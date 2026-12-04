@@ -1,5 +1,6 @@
 import os
 import time
+import random
 import requests
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +18,10 @@ API_TOKEN = os.getenv("API_TOKEN")
 GREEN_API_URL = os.getenv("GREEN_API_URL", "https://7107.api.greenapi.com/waInstance")
 CHAT_ID_GRUPO = os.getenv("CHAT_ID_GRUPO", "") # Se usa para los mensajes autónomos
 
+# IA opcional para comentarios de ataques (si se deja vacío usa respuestas inteligentes locales)
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+
 HEADERS = {
     "Authorization": f"Bearer {COC_TOKEN}",
     "Accept": "application/json"
@@ -25,7 +30,6 @@ HEADERS = {
 # ==========================================
 # 📚 CATÁLOGO ACTUAL DE TROPAS (ALDEA PRINCIPAL)
 # ==========================================
-# Formato: numero: ("Nombre en menú", ["Nombre exacto en API Supercell"])
 CATALOGO_TROPAS = {
     "1": {
         "titulo": "🟣 TROPAS DE ELIXIR",
@@ -106,14 +110,141 @@ def mantener_vivo():
     httpd.serve_forever()
 
 # ==========================================
-# 🧠 MEMORIA DEL VIGILANTE
+# 🧠 MEMORIA DEL VIGILANTE Y CACHÉ CWL
 # ==========================================
-ESTADO_GUERRA_ANTERIOR = "desconocido"
+BOT_INICIALIZADO = False
+GUERRA_ACTIVA_KEY = None
+ESTADO_NORMAL_ANTERIOR = "desconocido"
+ULTIMA_GUERRA_NORMAL = None
+
 ATAQUES_REGISTRADOS = {}
-RECORDATORIO_ENVIADO = False
+RECORDATORIO_5H_ENVIADO = False
+PODIO_1H_ENVIADO = False
 PERFECTA_ANUNCIADA = False
+
+PREPARACIONES_ANUNCIADAS = set()
+INICIOS_ANUNCIADOS = set()
+GUERRAS_FIN_ANUNCIADAS = set()
+RESUMEN_SEMANA_CWL_ENVIADO = None
+
+CWL_SEASON_ACTUAL = None
+CWL_WAR_TAGS_POR_RONDA = {}
+CWL_GUERRAS_TERMINADAS_CACHE = {}
+
 ULTIMA_REVISION = 0
 INTERVALO_REVISION = 5 * 60  # Revisa cada 5 minutos
+
+# ==========================================
+# 💬 COMENTARISTA IA / MOTOR DE RESPUESTAS
+# ==========================================
+
+def generar_comentario_local(atacante, defensor, estrellas, dest, duracion):
+    nombre = atacante.get("name", "Guerrero")
+    th_atk = atacante.get("townhallLevel", 0)
+    th_def = defensor.get("townhallLevel", 0)
+    dif_th = th_def - th_atk  # > 0 significa que atacó a un TH más alto
+    mins, segs = divmod(int(duracion), 60)
+    tiempo_txt = f"{mins}m {segs}s"
+
+    if estrellas == 3:
+        if dif_th >= 1:
+            return random.choice([
+                f"¡Locura total! Un TH{th_atk} borrando a un TH{th_def} del mapa. ¡Qué clase, {nombre}!",
+                f"Sin miedo a nada: {nombre} subió contra un TH{th_def} y lo dejó en cenizas. 🔥",
+                f"¡Eso merece estatua en la aldea! Pleno de TH{th_atk} a TH{th_def}."
+            ])
+        if duracion > 0 and duracion <= 110:
+            return random.choice([
+                f"¡Speedrun absoluto en {tiempo_txt}! Ni tiempo le dio de defenderse. ⚡",
+                f"¿Ataque o trámite? {nombre} barrió esa aldea en apenas {tiempo_txt}. 🚀",
+                f"¡Qué velocidad! 100% en {tiempo_txt}, pura precisión quirúrgica."
+            ])
+        if duracion >= 165:
+            return random.choice([
+                f"¡Al límite del reloj ({tiempo_txt})! Con suspenso hasta el último segundo, pero pleno al fin. 😅🔥",
+                f"¡No apto para cardíacos! {nombre} sacó el 100% sobre la bocina.",
+                f"Sufriendo hasta el final, pero las 3 estrellas se quedan en casa. 💪"
+            ])
+        return random.choice([
+            f"¡Pleno impecable de {nombre}! Tres estrellas limpias para el marcador. 🌟",
+            f"¡Aplausos! {nombre} pasó por encima de esa base y no dejó ni una choza. 🔥",
+            f"¡Excelente ataque, {nombre}! Así se aseguran las guerras. 🌙✨"
+        ])
+
+    if estrellas == 2:
+        if dest >= 95:
+            return random.choice([
+                f"¡Uy, ese {int(dest)}% duele en el alma! Faltó un suspiro para el pleno, tremendo intento {nombre}. 😭👏",
+                f"¡Casi la borra completa! Un {int(dest)}% bravísimo, la próxima cae el 100% seguro.",
+                f"A nada de las 3 estrellas ({int(dest)}%), igual sumaste oro puro para el clan. 💪"
+            ])
+        if dif_th >= 1:
+            return random.choice([
+                f"¡Muy bien jugado! Sacarle 2 estrellas y {int(dest)}% a un TH{th_def} siendo TH{th_atk} vale oro. 👏",
+                f"Gran ataque hacia arriba de {nombre}: dos estrellas muy valiosas contra un TH superior."
+            ])
+        if dest >= 75:
+            return random.choice([
+                f"¡Sólido {int(dest)}% y 2 estrellas seguras! Buen aporte al marcador, {nombre}. 👏",
+                f"Buen ataque de {nombre}, sumando estrellas firmes y buen porcentaje para el desempate."
+            ])
+        return random.choice([
+            f"¡Dos estrellas a la bolsa! Todo suma para asegurar la victoria, bien ahí {nombre}. 👍",
+            f"Se aseguraron las 2 estrellas, ¡gracias por cumplir, {nombre}! 🌙"
+        ])
+
+    if estrellas == 1:
+        if dest >= 80:
+            return random.choice([
+                f"¡Qué mala suerte con ese Ayuntamiento! {int(dest)}% de destrucción es una bestialidad, ánimo {nombre}. 💪",
+                f"Destruiste casi toda la aldea ({int(dest)}%), solo se resistió el TH. ¡La revancha viene fuerte!"
+            ])
+        return random.choice([
+            f"¡Se luchó hasta el final! Una estrella y {int(dest)}% que igual ayudan al equipo, ánimo {nombre}. 🌙",
+            f"Aldea dura esa, pero se cumplió y se sumó. ¡A sacarse la espina en el próximo ataque! 💪"
+        ])
+
+    return random.choice([
+        f"¡Ánimo {nombre}! A los mejores también les pasa un tropiezo, en el siguiente la rompes. 💪🌙",
+        f"¡No pasa nada, {nombre}! Lo importante es estar presente y atacar. ¡La revancha será tuya! 🔥"
+    ])
+
+def generar_comentario_ataque(atacante, defensor, estrellas, dest, duracion):
+    if GEMINI_API_KEY:
+        try:
+            mins, segs = divmod(int(duracion), 60)
+            prompt = (
+                "Eres Luni, el bot comentarista buena onda de un clan de Clash of Clans en WhatsApp. "
+                "Escribe UN solo comentario breve (máximo 18 palabras), natural, entretenido y en español latino "
+                "reaccionando a este ataque de guerra. No uses comillas, no repitas los datos como lista, "
+                "usa máximo 1 o 2 emojis y siempre mantén un tono positivo y motivador (incluso si falló).\n"
+                f"Atacante: {atacante.get('name', 'Jugador')} (TH{atacante.get('townhallLevel', '?')}, posición #{atacante.get('mapPosition', '?')})\n"
+                f"Defensor: {defensor.get('name', 'Rival')} (TH{defensor.get('townhallLevel', '?')}, posición #{defensor.get('mapPosition', '?')})\n"
+                f"Resultado: {estrellas} estrellas, {dest}% de destrucción, duración {mins}m {segs}s."
+            )
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0.9, "maxOutputTokens": 60}
+            }
+            res = requests.post(url, json=payload, timeout=8)
+            if res.status_code == 200:
+                data = res.json()
+                texto = (
+                    data.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                    .strip()
+                    .strip('"')
+                    .strip("'")
+                )
+                if texto:
+                    return texto.replace("\n", " ")
+        except Exception as e:
+            print(f"⚠️ Fallback comentario local (error IA): {e}")
+
+    return generar_comentario_local(atacante, defensor, estrellas, dest, duracion)
 
 # ==========================================
 # 🛠️ FUNCIONES DE SUPERCELL
@@ -127,56 +258,147 @@ def consultar_api_coc(endpoint):
     except:
         return None
 
-def obtener_datos_guerra():
-    clan_tag_hash = f"#{TAG_CLAN}"
-    
-    res_normal = consultar_api_coc(f"clans/%23{TAG_CLAN}/currentwar")
-    if res_normal and res_normal.status_code == 200:
-        datos = res_normal.json()
-        if datos.get("state") != "notInWar":
-            guerra = normalizar_guerra(datos, clan_tag_hash)
-            guerra["isCWL"] = False # MARCADOR DE GUERRA NORMAL
-            return guerra
-
-    res_liga = consultar_api_coc(f"clans/%23{TAG_CLAN}/currentwar/leaguegroup")
-    if res_liga and res_liga.status_code == 200:
-        datos_liga = res_liga.json()
-        guerra_preparacion, guerra_terminada = None, None
-
-        for ronda in datos_liga.get("rounds", []):
-            for war_tag in ronda.get("warTags", []):
-                if war_tag == "#0": continue
-                res_war = consultar_api_coc(f"clanwarleagues/wars/%23{war_tag.replace('#', '')}")
-                if res_war and res_war.status_code == 200:
-                    guerra = res_war.json()
-                    c_tag, o_tag = guerra.get("clan", {}).get("tag"), guerra.get("opponent", {}).get("tag")
-
-                    if c_tag == clan_tag_hash or o_tag == clan_tag_hash:
-                        guerra = normalizar_guerra(guerra, clan_tag_hash)
-                        guerra["isCWL"] = True  # MARCADOR DE LIGA CWL
-                        estado = guerra.get("state")
-                        if estado == "inWar": return guerra
-                        elif estado == "preparation" and not guerra_preparacion: guerra_preparacion = guerra
-                        elif estado == "warEnded": guerra_terminada = guerra
-
-        if guerra_preparacion: return guerra_preparacion
-        if guerra_terminada: return guerra_terminada
-
-    return {"state": "notInWar"}
-
 def normalizar_guerra(guerra, mi_clan_tag):
     if guerra.get("opponent", {}).get("tag") == mi_clan_tag:
         guerra["clan"], guerra["opponent"] = guerra["opponent"], guerra["clan"]
     return guerra
 
-def calcular_tiempo(fecha_coc):
+def _consultar_war_cwl(war_tag):
+    res = consultar_api_coc(f"clanwarleagues/wars/%23{war_tag.replace('#', '')}")
+    if res and res.status_code == 200:
+        return war_tag, res.json()
+    return war_tag, None
+
+def obtener_todas_guerras_cwl():
+    global CWL_SEASON_ACTUAL, CWL_WAR_TAGS_POR_RONDA, CWL_GUERRAS_TERMINADAS_CACHE
+
+    clan_tag_hash = f"#{TAG_CLAN}"
+    res_liga = consultar_api_coc(f"clans/%23{TAG_CLAN}/currentwar/leaguegroup")
+    if not res_liga or res_liga.status_code != 200:
+        return [], None, None, 0
+
+    datos_liga = res_liga.json()
+    season = datos_liga.get("season", "desconocida")
+    estado_liga = datos_liga.get("state", "unknown")
+    rondas = datos_liga.get("rounds", [])
+    total_rondas = len(rondas)
+
+    if CWL_SEASON_ACTUAL != season:
+        CWL_SEASON_ACTUAL = season
+        CWL_WAR_TAGS_POR_RONDA.clear()
+        CWL_GUERRAS_TERMINADAS_CACHE.clear()
+
+    guerras_luni = []
+
+    for idx, ronda in enumerate(rondas, start=1):
+        war_tags = [wt for wt in ronda.get("warTags", []) if wt and wt != "#0"]
+        if not war_tags:
+            continue
+
+        tag_conocido = CWL_WAR_TAGS_POR_RONDA.get(idx)
+        if tag_conocido:
+            if tag_conocido in CWL_GUERRAS_TERMINADAS_CACHE:
+                guerras_luni.append(CWL_GUERRAS_TERMINADAS_CACHE[tag_conocido])
+                continue
+
+            _, guerra = _consultar_war_cwl(tag_conocido)
+            if guerra:
+                guerra = normalizar_guerra(guerra, clan_tag_hash)
+                guerra["isCWL"] = True
+                guerra["warTag"] = tag_conocido
+                guerra["diaCWL"] = idx
+                guerra["totalDiasCWL"] = total_rondas
+                if guerra.get("state") == "warEnded":
+                    CWL_GUERRAS_TERMINADAS_CACHE[tag_conocido] = guerra
+                guerras_luni.append(guerra)
+            continue
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            resultados = list(executor.map(_consultar_war_cwl, war_tags))
+
+        for wt, guerra in resultados:
+            if not guerra:
+                continue
+            c_tag = guerra.get("clan", {}).get("tag")
+            o_tag = guerra.get("opponent", {}).get("tag")
+            if c_tag == clan_tag_hash or o_tag == clan_tag_hash:
+                CWL_WAR_TAGS_POR_RONDA[idx] = wt
+                guerra = normalizar_guerra(guerra, clan_tag_hash)
+                guerra["isCWL"] = True
+                guerra["warTag"] = wt
+                guerra["diaCWL"] = idx
+                guerra["totalDiasCWL"] = total_rondas
+                if guerra.get("state") == "warEnded":
+                    CWL_GUERRAS_TERMINADAS_CACHE[wt] = guerra
+                guerras_luni.append(guerra)
+                break
+
+    guerras_luni.sort(key=lambda g: g.get("diaCWL", 0))
+    return guerras_luni, season, estado_liga, total_rondas
+
+def obtener_guerra_normal():
+    clan_tag_hash = f"#{TAG_CLAN}"
+    res_normal = consultar_api_coc(f"clans/%23{TAG_CLAN}/currentwar")
+    if res_normal and res_normal.status_code == 200:
+        datos = res_normal.json()
+        if datos.get("state") != "notInWar":
+            guerra = normalizar_guerra(datos, clan_tag_hash)
+            guerra["isCWL"] = False
+            guerra["warTag"] = f"normal_{guerra.get('startTime', '')}_{guerra.get('opponent', {}).get('tag', '')}"
+            return guerra
+    return None
+
+def obtener_datos_guerra():
+    guerra_normal = obtener_guerra_normal()
+    if guerra_normal:
+        return guerra_normal
+
+    guerras_cwl, _, _, _ = obtener_todas_guerras_cwl()
+    if guerras_cwl:
+        en_guerra = [g for g in guerras_cwl if g.get("state") == "inWar"]
+        if en_guerra:
+            return en_guerra[-1]
+
+        en_prep = [g for g in guerras_cwl if g.get("state") == "preparation"]
+        if en_prep:
+            return en_prep[0]
+
+        terminadas = [g for g in guerras_cwl if g.get("state") == "warEnded"]
+        if terminadas:
+            return terminadas[-1]
+
+    return {"state": "notInWar"}
+
+def obtener_segundos_restantes(fecha_coc):
     try:
         fecha_obj = datetime.strptime(fecha_coc, "%Y%m%dT%H%M%S.%fZ").replace(tzinfo=timezone.utc)
-        restante = fecha_obj - datetime.now(timezone.utc)
-        if restante.total_seconds() < 0: return "0h 0m"
-        horas, resto = divmod(restante.total_seconds(), 3600)
-        return f"{int(horas)}h {int(resto // 60)}m"
-    except: return "Desconocido"
+        return (fecha_obj - datetime.now(timezone.utc)).total_seconds()
+    except:
+        return None
+
+def calcular_tiempo(fecha_coc):
+    restante = obtener_segundos_restantes(fecha_coc)
+    if restante is None:
+        return "Desconocido"
+    if restante < 0:
+        return "0h 0m"
+    horas, resto = divmod(restante, 3600)
+    return f"{int(horas)}h {int(resto // 60)}m"
+
+def formatear_porcentaje(valor):
+    return f"{valor:.1f}%" if valor % 1 != 0 else f"{int(valor)}%"
+
+def evaluar_resultado_guerra(mi_clan, rival):
+    e_luni, e_rival = mi_clan.get("stars", 0), rival.get("stars", 0)
+    d_luni, d_rival = mi_clan.get("destructionPercentage", 0), rival.get("destructionPercentage", 0)
+    nombre_luni = mi_clan.get("name", "Luni")
+    nombre_rival = rival.get("name", "Rival")
+
+    if e_luni > e_rival or (e_luni == e_rival and d_luni > d_rival):
+        return "win", f"🎉 ¡VICTORIA DE {nombre_luni.upper()}!"
+    elif e_rival > e_luni or (e_rival == e_luni and d_rival > d_luni):
+        return "lose", f"💀 DERROTA ANTE {nombre_rival.upper()}"
+    return "tie", "🤝 EMPATE"
 
 # ==========================================
 # 🔍 BUSCADOR DE NIVEL DE TROPAS DEL CLAN
@@ -231,7 +453,6 @@ def buscar_nivel_tropa_clan(cat, num):
     if not miembros:
         return "🌙 No se encontraron miembros en el clan."
 
-    # Consulta en paralelo para que responda en pocos segundos sin saturar Render
     resultados = []
     with ThreadPoolExecutor(max_workers=8) as executor:
         futuros = [executor.submit(consultar_tropa_jugador, m, api_names) for m in miembros]
@@ -244,7 +465,6 @@ def buscar_nivel_tropa_clan(cat, num):
     if max_nivel == 0:
         return f"🌙 Ningún miembro del clan tiene desbloqueada *{nombre_es}* todavía."
 
-    # Últimos 5 niveles (ej: max 9 -> muestra 9, 8, 7, 6, 5)
     nivel_minimo = max(1, max_nivel - 4)
 
     por_nivel = {}
@@ -280,8 +500,6 @@ def buscar_nivel_tropa_clan(cat, num):
 
 def cmd_tropas(comando):
     partes = comando.split()
-    
-    # Solo "!tropas" -> Menú principal
     if len(partes) == 1:
         return generar_menu_tropas_principal()
 
@@ -289,11 +507,9 @@ def cmd_tropas(comando):
     if cat not in CATALOGO_TROPAS:
         return "❌ Categoría inválida. Usa *!tropas 1* (Elixir), *!tropas 2* (Oscuro) o *!tropas 3* (Squads)."
 
-    # "!tropas 1" -> Lista de la categoría
     if len(partes) == 2:
         return generar_menu_categoria(cat)
 
-    # "!tropas 2 6" -> Búsqueda en todo el clan
     num = partes[2]
     if num not in CATALOGO_TROPAS[cat]["tropas"]:
         total = len(CATALOGO_TROPAS[cat]["tropas"])
@@ -333,8 +549,7 @@ def generar_limpieza(guerra):
         else:
             estrellas = mejor_ataque.get("stars", 0)
             if estrellas < 3:
-                dest = mejor_ataque.get('destructionPercentage', 0)
-                dest_str = f"{dest:.2f}%" if dest % 1 != 0 else f"{int(dest)}%"
+                dest_str = formatear_porcentaje(mejor_ataque.get('destructionPercentage', 0))
                 lineas.append(f"🎯 #{r.get('mapPosition')} TH{r.get('townhallLevel', '?')} — {estrellas}⭐ ({dest_str})")
     
     if not lineas:
@@ -350,7 +565,8 @@ def generar_rival(guerra):
     tag = rival.get("tag", "").replace("#", "")
     res = consultar_api_coc(f"clans/%23{tag}")
     
-    msg = f"🕵️‍♂️ *RADIOGRAFÍA DEL RIVAL: {rival.get('name')}* 🕵️‍♂️\n\n"
+    dia_txt = f" (DÍA {guerra.get('diaCWL')})" if guerra.get("isCWL") and guerra.get("diaCWL") else ""
+    msg = f"🕵️‍♂️ *RADIOGRAFÍA DEL RIVAL{dia_txt}: {rival.get('name', 'Rival')}* 🕵️‍♂️\n\n"
     if res and res.status_code == 200:
         datos = res.json()
         publico = datos.get("isWarLogPublic", False)
@@ -373,7 +589,7 @@ def generar_historial():
     res_perfil = consultar_api_coc(f"clans/%23{TAG_CLAN}")
     res_log = consultar_api_coc(f"clans/%23{TAG_CLAN}/warlog")
     
-    msg = f"📈 *RENDIMIENTO DE LUNI* 📈\n\n"
+    msg = "📈 *RENDIMIENTO DE LUNI* 📈\n\n"
     
     if res_perfil and res_perfil.status_code == 200:
         datos_p = res_perfil.json()
@@ -398,27 +614,92 @@ def generar_historial():
         
     return msg
 
+def generar_record_cwl_linea(guerras_cwl):
+    terminadas = [g for g in guerras_cwl if g.get("state") == "warEnded"]
+    if not terminadas:
+        return ""
+
+    v, d, e = 0, 0, 0
+    iconos = []
+    for g in terminadas:
+        res, _ = evaluar_resultado_guerra(g.get("clan", {}), g.get("opponent", {}))
+        if res == "win":
+            v += 1
+            iconos.append("✅")
+        elif res == "lose":
+            d += 1
+            iconos.append("❌")
+        else:
+            e += 1
+            iconos.append("🤝")
+
+    texto_record = f"{v}V - {d}D" + (f" - {e}E" if e > 0 else "")
+    return f"📅 Récord de la Liga: *{texto_record}* ({' '.join(iconos)})"
+
+def generar_resumen_semana_cwl(guerras_cwl):
+    terminadas = [g for g in guerras_cwl if g.get("state") == "warEnded"]
+    if not terminadas:
+        return "🌙 Aún no hay días terminados en esta Liga."
+
+    nombre_clan = terminadas[-1].get("clan", {}).get("name", "Luni")
+    v, d, e = 0, 0, 0
+    estrellas_ataque = 0
+    lineas_dias = []
+
+    for g in terminadas:
+        mc, rv = g.get("clan", {}), g.get("opponent", {})
+        res, _ = evaluar_resultado_guerra(mc, rv)
+        el, er = mc.get("stars", 0), rv.get("stars", 0)
+        estrellas_ataque += el
+
+        if res == "win":
+            v += 1
+            icono = "✅"
+        elif res == "lose":
+            d += 1
+            icono = "❌"
+        else:
+            e += 1
+            icono = "🤝"
+
+        lineas_dias.append(f"• Día {g.get('diaCWL', '?')}: {icono} vs {rv.get('name', 'Rival')} ({el} ⭐ - {er} ⭐)")
+
+    bonus_victorias = v * 10
+    estrellas_totales = estrellas_ataque + bonus_victorias
+
+    msg = f"🏆 *RESUMEN FINAL DE LA LIGA — {nombre_clan.upper()}* 🏆\n"
+    msg += "━━━━━━━━━━━━━━━━━\n\n"
+    msg += f"📊 Récord Final: *{v} Victorias | {d} Derrotas" + (f" | {e} Empates" if e > 0 else "") + "*\n"
+    msg += f"⭐ Estrellas ganadas: *{estrellas_ataque}* (+{bonus_victorias} bonus) = *{estrellas_totales} ⭐*\n\n"
+    msg += "\n".join(lineas_dias)
+    return msg
+
 def generar_resultados_finales(mi_clan, rival, guerra, terminada=False):
+    es_final = terminada or (guerra.get("state") == "warEnded")
     e_luni, e_rival = mi_clan.get('stars', 0), rival.get('stars', 0)
     d_luni, d_rival = mi_clan.get('destructionPercentage', 0), rival.get('destructionPercentage', 0)
+    nombre_luni = mi_clan.get('name', 'Luni')
+    nombre_rival = rival.get('name', 'Rival')
     
     d_luni_str = f"{d_luni:.2f}%" if d_luni % 1 != 0 else f"{int(d_luni)}%"
     d_rival_str = f"{d_rival:.2f}%" if d_rival % 1 != 0 else f"{int(d_rival)}%"
 
-    titulo = "🏁 RESULTADO FINAL DE LA GUERRA" if terminada else "📊 RESULTADO DE LA GUERRA"
+    if guerra.get("isCWL"):
+        dia = guerra.get("diaCWL", "?")
+        titulo = f"🏁 *RESULTADO FINAL — LIGA DÍA {dia}*" if es_final else f"📊 *RESULTADO — LIGA DÍA {dia}*"
+    else:
+        titulo = "🏁 *RESULTADO FINAL DE LA GUERRA*" if es_final else "📊 *RESULTADO DE LA GUERRA*"
 
     msg = f"{titulo}\n\n"
-    msg += f"🏰 {mi_clan.get('name')} — {e_luni} ⭐ • {d_luni_str}\n"
-    msg += f"⚔ {rival.get('name')} — {e_rival} ⭐ • {d_rival_str}\n\n"
+    msg += f"🏰 {nombre_luni} — {e_luni} ⭐ • {d_luni_str}\n"
+    msg += f"⚔ {nombre_rival} — {e_rival} ⭐ • {d_rival_str}\n\n"
     
-    if terminada:
-        ganador = "Empate 🤝"
-        if e_luni > e_rival or (e_luni == e_rival and d_luni > d_rival): ganador = f"🎉 {mi_clan.get('name')}"
-        elif e_rival > e_luni or (e_rival == e_luni and d_rival > d_luni): ganador = f"💀 {rival.get('name')}"
-        msg += f"🏆 GANADOR: {ganador}\n\n"
+    if es_final:
+        _, banner = evaluar_resultado_guerra(mi_clan, rival)
+        msg += f"🏆 *{banner}*\n\n"
 
     msg += "━━━━━━━━━━━━━━━━━\n\n"
-    msg += f"👥 ATAQUES DE {mi_clan.get('name').upper()}\n\n"
+    msg += f"👥 ATAQUES DE {nombre_luni.upper()}\n\n"
 
     membros = sorted(mi_clan.get("members", []), key=lambda x: x.get("mapPosition", 999))
     rival_map = {r.get("tag"): r.get("mapPosition") for r in rival.get("members", [])}
@@ -429,21 +710,21 @@ def generar_resultados_finales(mi_clan, rival, guerra, terminada=False):
         if not ataques_hechos: continue
         
         ataques_registrados = True
-        msg += f"👤 #{m.get('mapPosition')} {m.get('name')}\n"
+        msg += f"👤 {m.get('mapPosition')}. {m.get('name')}\n"
         for atk in ataques_hechos:
             def_pos = rival_map.get(atk.get("defenderTag"), "?")
             estrellas = atk.get("stars", 0)
             stars_str = "⭐" * estrellas if estrellas > 0 else "0 ⭐"
-            dest = atk.get("destructionPercentage", 0)
-            dest_str = f"{dest:.2f}%" if dest % 1 != 0 else f"{int(dest)}%"
-            msg += f"🎯 #{def_pos} • {stars_str} • {dest_str}\n"
+            dest_str = formatear_porcentaje(atk.get("destructionPercentage", 0))
+            msg += f"🎯 {def_pos}. • {stars_str} • {dest_str}\n"
         msg += "\n"
 
-    if not ataques_registrados: msg += "Aún no hay ataques registrados en esta guerra."
+    if not ataques_registrados: msg += "Aún no hay ataques registrados en esta batalla."
     return msg.strip()
 
 def generar_podio(mi_clan, titulo="🏆 *TOP 5 MVP - {clan}* 🏆"):
     membros = mi_clan.get("members", [])
+    nombre_clan = mi_clan.get("name", "Luni")
     atacantes = []
     
     for m in membros:
@@ -452,30 +733,101 @@ def generar_podio(mi_clan, titulo="🏆 *TOP 5 MVP - {clan}* 🏆"):
             estrellas = sum(atk.get("stars", 0) for atk in ataques)
             destruccion = sum(atk.get("destructionPercentage", 0) for atk in ataques)
             duracion = sum(atk.get("duration", 0) for atk in ataques) 
-            atacantes.append({"nombre": m.get("name"), "estrellas": estrellas, "destruccion": destruccion, "duracion": duracion})
+            atacantes.append({
+                "nombre": m.get("name"),
+                "estrellas": estrellas,
+                "destruccion": destruccion,
+                "duracion": duracion,
+                "ataques": len(ataques)
+            })
             
     if not atacantes: return "🌙 Aún no hay ataques registrados para armar el podio."
         
     atacantes_ordenados = sorted(atacantes, key=lambda x: (x["estrellas"], x["destruccion"], -x["duracion"]), reverse=True)
     top5 = atacantes_ordenados[:5]
     
-    msg = titulo.format(clan=mi_clan.get('name').upper()) + "\n━━━━━━━━━━━━━━━━━\n\n"
+    msg = titulo.format(clan=nombre_clan.upper()) + "\n━━━━━━━━━━━━━━━━━\n\n"
     
     for i, atk in enumerate(top5):
         medalla = ["🥇", "🥈", "🥉", "🏅", "🏅"][i] if i < 5 else "🏅"
-        dest_str = f"{atk['destruccion']:.2f}%" if atk['destruccion'] % 1 != 0 else f"{int(atk['destruccion'])}%"
-        mins, segs = divmod(atk['duracion'], 60)
-        msg += f"{medalla} {atk['nombre']}\n   ↳ {atk['estrellas']} ⭐ • {dest_str} • ⏱️ {mins}m {segs}s\n\n"
+        dest_total_str = formatear_porcentaje(atk['destruccion'])
+        dest_prom = atk['destruccion'] / atk['ataques']
+        dest_prom_str = formatear_porcentaje(dest_prom)
+        dest_texto = f"{dest_total_str} ({dest_prom_str} prom.)" if atk['ataques'] > 1 else dest_total_str
+        mins, segs = divmod(int(atk['duracion']), 60)
+        msg += f"{medalla} {atk['nombre']}\n   ↳ {atk['estrellas']} ⭐ • 💥 {dest_texto} • ⏱️ {mins}m {segs}s\n\n"
+
+    return msg.strip()
+
+def generar_podio_cwl_acumulado(guerras_cwl, titulo=None):
+    guerras_validas = [g for g in guerras_cwl if g.get("state") in ["inWar", "warEnded"]]
+    if not guerras_validas:
+        return "🌙 Aún no hay días iniciados ni ataques registrados para armar el podio de la Liga."
+
+    nombre_clan = guerras_validas[-1].get("clan", {}).get("name", "Luni")
+    dias = sorted([g.get("diaCWL", 0) for g in guerras_validas if g.get("diaCWL")])
+    rango_dias = f"DÍA {dias[0]}" if len(dias) == 1 else f"DÍAS {dias[0]}–{dias[-1]}"
+
+    acumulado = {}
+    for g in guerras_validas:
+        for m in g.get("clan", {}).get("members", []):
+            tag = m.get("tag")
+            if not tag:
+                continue
+            if tag not in acumulado:
+                acumulado[tag] = {
+                    "nombre": m.get("name", "?"),
+                    "estrellas": 0,
+                    "destruccion": 0,
+                    "duracion": 0,
+                    "ataques": 0,
+                    "dias_alineado": 0
+                }
+            acumulado[tag]["nombre"] = m.get("name", acumulado[tag]["nombre"])
+            acumulado[tag]["dias_alineado"] += 1
+
+            ataques = m.get("attacks", [])
+            if ataques:
+                acumulado[tag]["ataques"] += len(ataques)
+                acumulado[tag]["estrellas"] += sum(atk.get("stars", 0) for atk in ataques)
+                acumulado[tag]["destruccion"] += sum(atk.get("destructionPercentage", 0) for atk in ataques)
+                acumulado[tag]["duracion"] += sum(atk.get("duration", 0) for atk in ataques)
+
+    atacantes = [j for j in acumulado.values() if j["ataques"] > 0]
+    if not atacantes:
+        return "🌙 Aún no hay ataques registrados en esta Liga para armar el podio."
+
+    atacantes_ordenados = sorted(
+        atacantes,
+        key=lambda x: (x["estrellas"], x["destruccion"], -x["duracion"]),
+        reverse=True
+    )
+    top5 = atacantes_ordenados[:5]
+
+    if not titulo:
+        titulo = f"🏆 *TOP 5 ACUMULADO LIGA ({rango_dias}) — {nombre_clan.upper()}* 🏆"
+    else:
+        titulo = titulo.format(clan=nombre_clan.upper(), rango=rango_dias)
+
+    msg = f"{titulo}\n━━━━━━━━━━━━━━━━━\n\n"
+    for i, atk in enumerate(top5):
+        medalla = ["🥇", "🥈", "🥉", "🏅", "🏅"][i] if i < 5 else "🏅"
+        dest_total_str = formatear_porcentaje(atk["destruccion"])
+        dest_prom = atk["destruccion"] / atk["ataques"]
+        dest_prom_str = formatear_porcentaje(dest_prom)
+        mins, segs = divmod(int(atk["duracion"]), 60)
+        msg += f"{medalla} {atk['nombre']}\n"
+        msg += f"   ↳ {atk['estrellas']} ⭐ • 💥 {dest_total_str} ({dest_prom_str} prom.) • ⏱️ {mins}m {segs}s • ⚔️ {atk['ataques']}/{atk['dias_alineado']} atq\n\n"
 
     return msg.strip()
 
 def generar_mensaje_pendientes(guerra, es_automatico=True):
     mi_clan, rival = guerra.get("clan", {}), guerra.get("opponent", {})
-    titulo = "⏰ *¡ATENCIÓN! ÚLTIMAS HORAS DE GUERRA* ⏰" if es_automatico else "📋 *REPORTE DE ATAQUES PENDIENTES* 📋"
+    titulo = "⏰ *¡ATENCIÓN! ÚLTIMAS 5 HORAS* ⏰" if es_automatico else "📋 *REPORTE DE ATAQUES PENDIENTES* 📋"
     
     es_cwl = guerra.get("isCWL", False)
     ataques_permitidos = 1 if es_cwl else guerra.get("attacksPerMember", 2)
-    tipo_guerra = "Liga de Guerras de Clanes" if es_cwl else "Guerra de Clanes"
+    tipo_guerra = f"Liga de Guerras — Día {guerra.get('diaCWL', '?')}" if es_cwl else "Guerra de Clanes"
     
     msg = f"{titulo}\n\n🏆 Pendientes\n🏟️ {tipo_guerra}\n"
     msg += f"⭐ Equipo: {mi_clan.get('stars', 0)} | Rival: {rival.get('stars', 0)}\n"
@@ -512,97 +864,255 @@ def enviar_autonomo(mensaje):
 # 🤖 EL VIGILANTE (EVENTOS AUTÓNOMOS)
 # ==========================================
 
-def verificar_cambios_guerra():
-    global ESTADO_GUERRA_ANTERIOR, ATAQUES_REGISTRADOS, RECORDATORIO_ENVIADO, PERFECTA_ANUNCIADA
-    
-    guerra = obtener_datos_guerra()
-    estado_actual = guerra.get("state")
-    if not estado_actual: return
+def _procesar_eventos_en_guerra(guerra, guerras_cwl=None):
+    global ATAQUES_REGISTRADOS, RECORDATORIO_5H_ENVIADO, PODIO_1H_ENVIADO, PERFECTA_ANUNCIADA
 
     mi_clan, rival = guerra.get("clan", {}), guerra.get("opponent", {})
+    nombre_clan = mi_clan.get("name", "Luni")
+    es_cwl = guerra.get("isCWL", False)
 
-    if ESTADO_GUERRA_ANTERIOR == "desconocido":
-        ESTADO_GUERRA_ANTERIOR = estado_actual
-        if estado_actual == "inWar":
-            for m in mi_clan.get("members", []):
-                ATAQUES_REGISTRADOS[m.get("tag")] = len(m.get("attacks", []))
+    # 1. Detectar nuevos ataques y comentar
+    for m in mi_clan.get("members", []):
+        tag = m.get("tag")
+        ataques = m.get("attacks", [])
+        act_len = len(ataques)
+        ant_len = ATAQUES_REGISTRADOS.get(tag, -1)
+
+        if ant_len != -1 and act_len > ant_len:
+            for nuevo_atk in ataques[ant_len:]:
+                defensor = next((r for r in rival.get("members", []) if r.get("tag") == nuevo_atk.get("defenderTag")), {})
+                duracion = int(nuevo_atk.get("duration", 0))
+                mins, segs = divmod(duracion, 60)
+
+                estrellas = nuevo_atk.get('stars', 0)
+                stars_str = "⭐" * estrellas if estrellas > 0 else "0 ⭐"
+                dest = nuevo_atk.get('destructionPercentage', 0)
+                dest_str = formatear_porcentaje(dest)
+
+                comentario = generar_comentario_ataque(m, defensor, estrellas, dest, duracion)
+
+                msg_atk = (
+                    f"⚔️ *NUEVO ATAQUE*\n\n"
+                    f"👤 {m.get('mapPosition', '?')}. {m.get('name', '?')}\n"
+                    f"🎯 {defensor.get('mapPosition', '?')}. {defensor.get('name', 'Desconocido')} • {stars_str} • {dest_str}\n"
+                    f"⏱️ {mins}m {segs}s\n\n"
+                    f"💬 _{comentario}_"
+                )
+                enviar_autonomo(msg_atk)
+
+        ATAQUES_REGISTRADOS[tag] = act_len
+
+    # 2. Guerra perfecta
+    max_estrellas = guerra.get("teamSize", 0) * 3
+    if mi_clan.get('stars', 0) == max_estrellas and max_estrellas > 0 and not PERFECTA_ANUNCIADA:
+        enviar_autonomo("🌟 *¡GUERRA PERFECTA ALCANZADA!* 🌟\nEl clan logró todas las estrellas posibles.")
+        PERFECTA_ANUNCIADA = True
+
+    restante = obtener_segundos_restantes(guerra.get("endTime"))
+    if restante is None or restante <= 0:
         return
 
-    # EVENTO 1: Inicia Preparación
-    if ESTADO_GUERRA_ANTERIOR != "preparation" and estado_actual == "preparation":
-        enviar_autonomo(f"🔎 *¡NUEVA GUERRA ENCONTRADA!*\nLuni ha entrado en fase de preparación contra {rival.get('name')}.")
-        enviar_autonomo(generar_rival(guerra))
-        
-        ATAQUES_REGISTRADOS.clear()
-        RECORDATORIO_ENVIADO, PERFECTA_ANUNCIADA = False, False
+    # 3. Recordatorio 5 horas (Pendientes + Limpieza)
+    if restante <= 18000 and not RECORDATORIO_5H_ENVIADO:
+        if mi_clan.get('stars', 0) < max_estrellas:
+            enviar_autonomo(generar_mensaje_pendientes(guerra, es_automatico=True))
+            enviar_autonomo(generar_limpieza(guerra))
+        RECORDATORIO_5H_ENVIADO = True
 
-    # EVENTO 2: Inicia Guerra
-    elif ESTADO_GUERRA_ANTERIOR != "inWar" and estado_actual == "inWar":
-        msg_inicio = (f"🔥 *¡LA GUERRA HA COMENZADO!* 🔥\n\n🌕 {mi_clan.get('name')}\n🌑 vs {rival.get('name')}\n\n"
-                      f"⏱️ Termina en: {calcular_tiempo(guerra.get('endTime'))}\n────────────────\n"
-                      f"✨ Análisis Estelar (Balance por TH)\n\n{generar_analisis_th(mi_clan, rival)}\n\n🌙 ¡Que la Luna guíe sus ataques!")
-        enviar_autonomo(msg_inicio)
-        
-        ATAQUES_REGISTRADOS.clear()
-        RECORDATORIO_ENVIADO, PERFECTA_ANUNCIADA = False, False
-        for m in mi_clan.get("members", []): ATAQUES_REGISTRADOS[m.get("tag")] = len(m.get("attacks", []))
+    # 4. Alerta 1 hora antes de terminar (Marcador + Podio en vivo)
+    if restante <= 3600 and not PODIO_1H_ENVIADO:
+        e_luni, e_rival = mi_clan.get("stars", 0), rival.get("stars", 0)
+        etiqueta = f"DÍA {guerra.get('diaCWL', '?')} DE LIGA" if es_cwl else "GUERRA"
+        enviar_autonomo(
+            f"⏳ *¡ÚLTIMA HORA — {etiqueta}!* ⏳\n"
+            f"🏰 {nombre_clan}: {e_luni} ⭐ vs {rival.get('name', 'Rival')}: {e_rival} ⭐\n"
+            f"⏰ Queda menos de 1 hora para cerrar el día."
+        )
+        if es_cwl and guerras_cwl:
+            enviar_autonomo(generar_podio_cwl_acumulado(guerras_cwl, titulo="🏆 *PODIO ACUMULADO PREVIO AL CIERRE ({rango}) — {clan}* 🏆"))
+        else:
+            enviar_autonomo(generar_podio(mi_clan, titulo="🏆 *PODIO PREVIO AL CIERRE — {clan}* 🏆"))
+        PODIO_1H_ENVIADO = True
 
-    # EVENTO 3: Finaliza Guerra
-    elif ESTADO_GUERRA_ANTERIOR == "inWar" and estado_actual in ["warEnded", "notInWar"]:
-        enviar_autonomo(generar_resultados_finales(mi_clan, rival, guerra, terminada=True))
-        enviar_autonomo(generar_podio(mi_clan, titulo="🏆 *TOP 5 FINAL DEL DÍA - {clan}* 🏆"))
-        
-        # EL HISTORIAL SOLO SE MUESTRA SI NO ES CWL (Guerra normal)
-        if not guerra.get("isCWL", False):
+def verificar_cambios_guerra():
+    global BOT_INICIALIZADO, GUERRA_ACTIVA_KEY, ESTADO_NORMAL_ANTERIOR, ULTIMA_GUERRA_NORMAL
+    global ATAQUES_REGISTRADOS, RECORDATORIO_5H_ENVIADO, PODIO_1H_ENVIADO, PERFECTA_ANUNCIADA
+    global RESUMEN_SEMANA_CWL_ENVIADO
+
+    guerra_normal = obtener_guerra_normal()
+
+    # ==========================================
+    # MODO A: GUERRA NORMAL ACTIVA
+    # ==========================================
+    if guerra_normal:
+        estado_actual = guerra_normal.get("state")
+        war_key = guerra_normal.get("warTag")
+        mi_clan, rival = guerra_normal.get("clan", {}), guerra_normal.get("opponent", {})
+
+        if not BOT_INICIALIZADO:
+            ESTADO_NORMAL_ANTERIOR = estado_actual
+            GUERRA_ACTIVA_KEY = war_key
+            ULTIMA_GUERRA_NORMAL = guerra_normal
+            if estado_actual == "inWar":
+                for m in mi_clan.get("members", []):
+                    ATAQUES_REGISTRADOS[m.get("tag")] = len(m.get("attacks", []))
+            elif estado_actual == "warEnded":
+                GUERRAS_FIN_ANUNCIADAS.add(war_key)
+            BOT_INICIALIZADO = True
+            return
+
+        if estado_actual == "preparation" and war_key not in PREPARACIONES_ANUNCIADAS:
+            PREPARACIONES_ANUNCIADAS.add(war_key)
+            enviar_autonomo(f"🔎 *¡NUEVA GUERRA ENCONTRADA!*\nLuni ha entrado en fase de preparación contra {rival.get('name', 'Rival')}.")
+            enviar_autonomo(generar_rival(guerra_normal))
+            ATAQUES_REGISTRADOS.clear()
+            RECORDATORIO_5H_ENVIADO = False
+            PODIO_1H_ENVIADO = False
+            PERFECTA_ANUNCIADA = False
+
+        elif estado_actual == "inWar":
+            ULTIMA_GUERRA_NORMAL = guerra_normal
+            if GUERRA_ACTIVA_KEY != war_key or ESTADO_NORMAL_ANTERIOR != "inWar":
+                GUERRA_ACTIVA_KEY = war_key
+                RECORDATORIO_5H_ENVIADO = False
+                PODIO_1H_ENVIADO = False
+                PERFECTA_ANUNCIADA = False
+                ATAQUES_REGISTRADOS = {m.get("tag"): 0 for m in mi_clan.get("members", [])}
+
+                if war_key not in INICIOS_ANUNCIADOS:
+                    INICIOS_ANUNCIADOS.add(war_key)
+                    msg_inicio = (
+                        f"🔥 *¡LA GUERRA HA COMENZADO!* 🔥\n\n🌕 {mi_clan.get('name', 'Luni')}\n🌑 vs {rival.get('name', 'Rival')}\n\n"
+                        f"⏱️ Termina en: {calcular_tiempo(guerra_normal.get('endTime'))}\n────────────────\n"
+                        f"✨ Análisis Estelar (Balance por TH)\n\n{generar_analisis_th(mi_clan, rival)}\n\n🌙 ¡Que la Luna guíe sus ataques!"
+                    )
+                    enviar_autonomo(msg_inicio)
+
+            _procesar_eventos_en_guerra(guerra_normal)
+
+        elif estado_actual == "warEnded" and war_key not in GUERRAS_FIN_ANUNCIADAS:
+            GUERRAS_FIN_ANUNCIADAS.add(war_key)
+            enviar_autonomo(generar_resultados_finales(mi_clan, rival, guerra_normal, terminada=True))
+            enviar_autonomo(generar_podio(mi_clan, titulo="🏆 *TOP 5 FINAL DE GUERRA — {clan}* 🏆"))
             enviar_autonomo(generar_historial())
-            
+            ATAQUES_REGISTRADOS.clear()
+
+        ESTADO_NORMAL_ANTERIOR = estado_actual
+        return
+
+    if BOT_INICIALIZADO and ESTADO_NORMAL_ANTERIOR == "inWar" and ULTIMA_GUERRA_NORMAL:
+        war_key = ULTIMA_GUERRA_NORMAL.get("warTag")
+        if war_key not in GUERRAS_FIN_ANUNCIADAS:
+            GUERRAS_FIN_ANUNCIADAS.add(war_key)
+            mc = ULTIMA_GUERRA_NORMAL.get("clan", {})
+            rv = ULTIMA_GUERRA_NORMAL.get("opponent", {})
+            enviar_autonomo(generar_resultados_finales(mc, rv, ULTIMA_GUERRA_NORMAL, terminada=True))
+            enviar_autonomo(generar_podio(mc, titulo="🏆 *TOP 5 FINAL DE GUERRA — {clan}* 🏆"))
+            enviar_autonomo(generar_historial())
+        ESTADO_NORMAL_ANTERIOR = "notInWar"
+        ULTIMA_GUERRA_NORMAL = None
         ATAQUES_REGISTRADOS.clear()
 
-    ESTADO_GUERRA_ANTERIOR = estado_actual
+    # ==========================================
+    # MODO B: LIGA DE GUERRAS (CWL)
+    # ==========================================
+    guerras_cwl, season, estado_liga, total_rondas = obtener_todas_guerras_cwl()
+    if not guerras_cwl:
+        if not BOT_INICIALIZADO:
+            BOT_INICIALIZADO = True
+        return
 
-    # EVENTOS DURANTE LA GUERRA
-    if estado_actual == "inWar":
-        for m in mi_clan.get("members", []):
-            tag = m.get("tag")
-            ataques = m.get("attacks", [])
-            act_len = len(ataques)
-            ant_len = ATAQUES_REGISTRADOS.get(tag, -1)
+    if not BOT_INICIALIZADO:
+        for g in guerras_cwl:
+            st = g.get("state")
+            wt = g.get("warTag")
+            if st == "warEnded":
+                GUERRAS_FIN_ANUNCIADAS.add(wt)
+                INICIOS_ANUNCIADOS.add(wt)
+                PREPARACIONES_ANUNCIADAS.add(wt)
+            elif st == "inWar":
+                GUERRA_ACTIVA_KEY = wt
+                INICIOS_ANUNCIADOS.add(wt)
+                PREPARACIONES_ANUNCIADAS.add(wt)
+                for m in g.get("clan", {}).get("members", []):
+                    ATAQUES_REGISTRADOS[m.get("tag")] = len(m.get("attacks", []))
+            elif st == "preparation":
+                PREPARACIONES_ANUNCIADAS.add(wt)
 
-            if ant_len != -1 and act_len > ant_len:
-                ultimo = ataques[-1]
-                defensor = next((r for r in rival.get("members", []) if r.get("tag") == ultimo.get("defenderTag")), {})
-                mins, segs = divmod(ultimo.get("duration", 0), 60)
-                
-                estrellas = ultimo.get('stars', 0)
-                stars_str = "⭐" * estrellas if estrellas > 0 else "0 ⭐"
-                dest = ultimo.get('destructionPercentage', 0)
-                dest_str = f"{dest:.2f}%" if dest % 1 != 0 else f"{int(dest)}%"
-                
-                msg_atk = (f"⚔️ NUEVO ATAQUE DE {mi_clan.get('name').upper()}\n\n"
-                           f"👤 #{m.get('mapPosition')} {m.get('name')}\n"
-                           f"🎯 #{defensor.get('mapPosition', '?')} {defensor.get('name', 'Desconocido')} • {stars_str} • {dest_str}\n"
-                           f"⏱ {mins}m {segs}s")
-                enviar_autonomo(msg_atk)
-            
-            ATAQUES_REGISTRADOS[tag] = act_len
+        if estado_liga == "ended" or (total_rondas > 0 and len(guerras_cwl) == total_rondas and all(g.get("state") == "warEnded" for g in guerras_cwl)):
+            RESUMEN_SEMANA_CWL_ENVIADO = season
 
-        max_estrellas = guerra.get("teamSize", 0) * 3
-        if mi_clan.get('stars', 0) == max_estrellas and max_estrellas > 0 and not PERFECTA_ANUNCIADA:
-            enviar_autonomo("🌟 *¡GUERRA PERFECTA ALCANZADA!* 🌟\nEl clan logró todas las estrellas posibles.")
-            PERFECTA_ANUNCIADA = True
+        BOT_INICIALIZADO = True
+        return
 
-        # EVENTO 4: Recordatorio 5 Horas
-        if guerra.get("endTime") and not RECORDATORIO_ENVIADO:
-            try:
-                f_obj = datetime.strptime(guerra["endTime"], "%Y%m%dT%H%M%S.%fZ").replace(tzinfo=timezone.utc)
-                restante = (f_obj - datetime.now(timezone.utc)).total_seconds()
-                
-                if 0 < restante <= 18000:
-                    if mi_clan.get('stars', 0) < max_estrellas:
-                        enviar_autonomo(generar_mensaje_pendientes(guerra, es_automatico=True))
-                        enviar_autonomo(generar_limpieza(guerra))
-                    RECORDATORIO_ENVIADO = True
-            except: pass
+    # 1. Detectar días de CWL recién terminados
+    for g in guerras_cwl:
+        wt = g.get("warTag")
+        if g.get("state") == "warEnded" and wt not in GUERRAS_FIN_ANUNCIADAS:
+            GUERRAS_FIN_ANUNCIADAS.add(wt)
+            mc, rv = g.get("clan", {}), g.get("opponent", {})
+            dia = g.get("diaCWL", "?")
+
+            enviar_autonomo(generar_resultados_finales(mc, rv, g, terminada=True))
+            enviar_autonomo(
+                generar_podio_cwl_acumulado(
+                    guerras_cwl,
+                    titulo=f"🏆 *TOP 5 ACUMULADO AL CIERRE DEL DÍA {dia} ({{rango}}) — {{clan}}* 🏆"
+                )
+            )
+
+    # 2. Detectar si terminó la semana completa de la Liga
+    liga_terminada = (
+        estado_liga == "ended"
+        or (total_rondas > 0 and len(guerras_cwl) == total_rondas and all(g.get("state") == "warEnded" for g in guerras_cwl))
+    )
+    if liga_terminada and RESUMEN_SEMANA_CWL_ENVIADO != season:
+        RESUMEN_SEMANA_CWL_ENVIADO = season
+        enviar_autonomo(generar_resumen_semana_cwl(guerras_cwl))
+        enviar_autonomo(
+            generar_podio_cwl_acumulado(
+                guerras_cwl,
+                titulo="🏅 *PODIO DEFINITIVO DE LA LIGA (PARA BONOS) — {clan}* 🏅"
+            )
+        )
+
+    # 3. Detectar nuevos días en preparación
+    for g in guerras_cwl:
+        wt = g.get("warTag")
+        if g.get("state") == "preparation" and wt not in PREPARACIONES_ANUNCIADAS:
+            PREPARACIONES_ANUNCIADAS.add(wt)
+            rv = g.get("opponent", {})
+            enviar_autonomo(
+                f"🔎 *¡NUEVA JORNADA DE LIGA EN PREPARACIÓN (DÍA {g.get('diaCWL', '?')})!*\n"
+                f"El próximo rival de Luni será *{rv.get('name', 'Rival')}*."
+            )
+            enviar_autonomo(generar_rival(g))
+
+    # 4. Revisar el día de CWL actualmente en combate
+    en_guerra = [g for g in guerras_cwl if g.get("state") == "inWar"]
+    if en_guerra:
+        g_activa = en_guerra[-1]
+        wt = g_activa.get("warTag")
+        mc, rv = g_activa.get("clan", {}), g_activa.get("opponent", {})
+
+        if GUERRA_ACTIVA_KEY != wt:
+            GUERRA_ACTIVA_KEY = wt
+            RECORDATORIO_5H_ENVIADO = False
+            PODIO_1H_ENVIADO = False
+            PERFECTA_ANUNCIADA = False
+            ATAQUES_REGISTRADOS = {m.get("tag"): 0 for m in mc.get("members", [])}
+
+            if wt not in INICIOS_ANUNCIADOS:
+                INICIOS_ANUNCIADOS.add(wt)
+                msg_inicio = (
+                    f"🔥 *¡COMENZÓ EL DÍA {g_activa.get('diaCWL', '?')} DE LA LIGA!* 🔥\n\n"
+                    f"🌕 {mc.get('name', 'Luni')}\n🌑 vs {rv.get('name', 'Rival')}\n\n"
+                    f"⏱️ Termina en: {calcular_tiempo(g_activa.get('endTime'))}\n────────────────\n"
+                    f"✨ Análisis Estelar (Balance por TH)\n\n{generar_analisis_th(mc, rv)}\n\n🌙 ¡Que la Luna guíe sus ataques!"
+                )
+                enviar_autonomo(msg_inicio)
+
+        _procesar_eventos_en_guerra(g_activa, guerras_cwl=guerras_cwl)
 
 # ==========================================
 # 🎮 COMANDOS
@@ -611,16 +1121,15 @@ def verificar_cambios_guerra():
 def cmd_time():
     guerra = obtener_datos_guerra()
     if guerra.get("state") == "notInWar": return "🌙 Luni no está en guerra ni en liga."
-    if guerra.get("state") == "warEnded": return "🌙 La batalla terminó."
+    if guerra.get("state") == "warEnded": return "🌙 La batalla ya terminó."
     fase = "⏳ La batalla *COMIENZA* en:" if guerra.get("state") == "preparation" else "⏰ La batalla *TERMINA* en:"
-    return f"⏳ *REPORTE DE TIEMPO* ⏳\n\n⚔️ *{guerra.get('clan', {}).get('name')}* vs *{guerra.get('opponent', {}).get('name')}*\n\n{fase} {calcular_tiempo(guerra.get('startTime' if guerra.get('state') == 'preparation' else 'endTime'))}"
+    return f"⏳ *REPORTE DE TIEMPO* ⏳\n\n⚔️ *{guerra.get('clan', {}).get('name', 'Luni')}* vs *{guerra.get('opponent', {}).get('name', 'Rival')}*\n\n{fase} {calcular_tiempo(guerra.get('startTime' if guerra.get('state') == 'preparation' else 'endTime'))}"
 
 def cmd_guerra():
     guerra = obtener_datos_guerra()
     estado = guerra.get("state")
     if estado == "notInWar": return "🌙 No hay guerra activa."
     
-    # === REDIRECCIÓN INTELIGENTE SI ES CWL ===
     if guerra.get("isCWL", False):
         return "🏆 Luni se encuentra disputando la Liga de Guerras de Clanes (CWL). Usa el comando *!cwl* para ver el estado."
     
@@ -628,55 +1137,91 @@ def cmd_guerra():
     analisis_th = generar_analisis_th(mi_clan, rival)
     
     if estado == "preparation":
-        return (f"⏳ *FASE DE PREPARACIÓN* ⏳\n\n⚔️ *{mi_clan.get('name')}* vs *{rival.get('name')}*\n\n"
-               f"⏳ La batalla *COMIENZA* en: *{calcular_tiempo(guerra.get('startTime'))}*\n────────────────\n"
-               f"✨ Balance de Ayuntamientos (TH)\n\n{analisis_th}\n\n¡Preparen sus aldeas!")
+        return (f"⏳ *FASE DE PREPARACIÓN* ⏳\n\n⚔️ *{mi_clan.get('name', 'Luni')}* vs *{rival.get('name', 'Rival')}*\n\n"
+                f"⏳ La batalla *COMIENZA* en: *{calcular_tiempo(guerra.get('startTime'))}*\n────────────────\n"
+                f"✨ Balance de Ayuntamientos (TH)\n\n{analisis_th}\n\n¡Preparen sus aldeas!")
     
-    return (f"🔥 *ESTADO DE LA GUERRA* 🔥\n\n🏰 *{mi_clan.get('name')}*: {mi_clan.get('stars', 0)} ⭐ ({mi_clan.get('destructionPercentage', 0):.2f}%)\n"
-           f"🆚\n🏰 *{rival.get('name')}*: {rival.get('stars', 0)} ⭐ ({rival.get('destructionPercentage', 0):.2f}%)\n"
-           f"────────────────\n✨ Balance de Ayuntamientos (TH)\n\n{analisis_th}\n\n⚔️ Usa !resultados para ver el detalle.")
+    if estado == "warEnded":
+        _, banner = evaluar_resultado_guerra(mi_clan, rival)
+        return (f"🏁 *GUERRA TERMINADA* 🏁\n\n🏆 *{banner}*\n\n"
+                f"🏰 *{mi_clan.get('name', 'Luni')}*: {mi_clan.get('stars', 0)} ⭐ ({mi_clan.get('destructionPercentage', 0):.2f}%)\n"
+                f"🆚\n🏰 *{rival.get('name', 'Rival')}*: {rival.get('stars', 0)} ⭐ ({rival.get('destructionPercentage', 0):.2f}%)\n\n"
+                f"⚔️ Usa *!resultados* o *!podio* para ver el detalle.")
+
+    return (f"🔥 *ESTADO DE LA GUERRA* 🔥\n\n🏰 *{mi_clan.get('name', 'Luni')}*: {mi_clan.get('stars', 0)} ⭐ ({mi_clan.get('destructionPercentage', 0):.2f}%)\n"
+            f"🆚\n🏰 *{rival.get('name', 'Rival')}*: {rival.get('stars', 0)} ⭐ ({rival.get('destructionPercentage', 0):.2f}%)\n"
+            f"────────────────\n✨ Balance de Ayuntamientos (TH)\n\n{analisis_th}\n\n⚔️ Usa !resultados para ver el detalle.")
 
 def cmd_cwl():
-    guerra = obtener_datos_guerra()
-    estado = guerra.get("state")
-    if estado == "notInWar": return "🌙 No hay Liga activa."
-    
-    # === REDIRECCIÓN INTELIGENTE SI ES GUERRA NORMAL ===
-    if not guerra.get("isCWL", False):
+    guerra_normal = obtener_guerra_normal()
+    if guerra_normal:
         return "⚔️ Luni se encuentra en una Guerra de Clanes normal. Usa el comando *!guerra* para ver el estado."
-    
-    mi_clan, rival = guerra.get("clan", {}), guerra.get("opponent", {})
-    analisis_th = generar_analisis_th(mi_clan, rival)
-    
-    if estado == "preparation":
-        return (f"⏳ *PREPARACIÓN DE LIGA (CWL)* ⏳\n\n🏆 *{mi_clan.get('name')}* vs *{rival.get('name')}*\n\n"
-               f"⏳ La batalla *COMIENZA* en: *{calcular_tiempo(guerra.get('startTime'))}*\n────────────────\n"
-               f"✨ Balance de Ayuntamientos (TH)\n\n{analisis_th}\n\n¡Preparen sus aldeas!")
-    
-    return (f"🏆 *ESTADO DE LA LIGA (CWL)* 🏆\n\n🏰 *{mi_clan.get('name')}*: {mi_clan.get('stars', 0)} ⭐ ({mi_clan.get('destructionPercentage', 0):.2f}%)\n"
-           f"🆚\n🏰 *{rival.get('name')}*: {rival.get('stars', 0)} ⭐ ({rival.get('destructionPercentage', 0):.2f}%)\n"
-           f"────────────────\n✨ Balance de Ayuntamientos (TH)\n\n{analisis_th}\n\n⚔️ Usa !resultados para ver el detalle.")
+
+    guerras_cwl, _, estado_liga, total_rondas = obtener_todas_guerras_cwl()
+    if not guerras_cwl:
+        return "🌙 No hay Liga activa."
+
+    en_guerra = [g for g in guerras_cwl if g.get("state") == "inWar"]
+    en_prep = [g for g in guerras_cwl if g.get("state") == "preparation"]
+    terminadas = [g for g in guerras_cwl if g.get("state") == "warEnded"]
+
+    record_linea = generar_record_cwl_linea(guerras_cwl)
+    record_bloque = f"\n{record_linea}\n" if record_linea else "\n"
+
+    if en_guerra:
+        guerra = en_guerra[-1]
+        mi_clan, rival = guerra.get("clan", {}), guerra.get("opponent", {})
+        analisis_th = generar_analisis_th(mi_clan, rival)
+        return (f"🏆 *ESTADO DE LA LIGA — DÍA {guerra.get('diaCWL', '?')}* 🏆\n"
+                f"{record_bloque}\n"
+                f"🏰 *{mi_clan.get('name', 'Luni')}*: {mi_clan.get('stars', 0)} ⭐ ({mi_clan.get('destructionPercentage', 0):.2f}%)\n"
+                f"🆚\n🏰 *{rival.get('name', 'Rival')}*: {rival.get('stars', 0)} ⭐ ({rival.get('destructionPercentage', 0):.2f}%)\n"
+                f"⏰ Termina en: *{calcular_tiempo(guerra.get('endTime'))}*\n"
+                f"────────────────\n✨ Balance de Ayuntamientos (TH)\n\n{analisis_th}\n\n"
+                f"⚔️ Usa *!resultados* o *!podio* para ver el detalle.")
+
+    if en_prep:
+        guerra = en_prep[0]
+        mi_clan, rival = guerra.get("clan", {}), guerra.get("opponent", {})
+        analisis_th = generar_analisis_th(mi_clan, rival)
+        return (f"⏳ *PREPARACIÓN DE LIGA — DÍA {guerra.get('diaCWL', '?')}* ⏳\n"
+                f"{record_bloque}\n"
+                f"🏆 *{mi_clan.get('name', 'Luni')}* vs *{rival.get('name', 'Rival')}*\n\n"
+                f"⏳ La batalla *COMIENZA* en: *{calcular_tiempo(guerra.get('startTime'))}*\n────────────────\n"
+                f"✨ Balance de Ayuntamientos (TH)\n\n{analisis_th}\n\n¡Preparen sus aldeas!")
+
+    if terminadas:
+        return generar_resumen_semana_cwl(guerras_cwl) + "\n\n🏆 Usa *!podio* para ver el Top 5 acumulado de la Liga."
+
+    return "🌙 No hay Liga activa."
 
 def cmd_resultados():
     guerra = obtener_datos_guerra()
     estado = guerra.get("state")
     if estado == "notInWar": return "🌙 No hay guerra activa."
     if estado == "preparation": return "🌙 La batalla está en fase de *Preparación*. Aún no hay ataques."
-    return generar_resultados_finales(guerra.get("clan", {}), guerra.get("opponent", {}), guerra, terminada=False)
+    return generar_resultados_finales(guerra.get("clan", {}), guerra.get("opponent", {}), guerra, terminada=(estado == "warEnded"))
 
 def cmd_ataques():
     guerra = obtener_datos_guerra()
     estado = guerra.get("state")
     if estado == "notInWar": return "🌙 No hay guerra activa."
     if estado == "preparation": return "🌙 La batalla está en fase de *Preparación*. Todos los ataques están pendientes."
+    if estado == "warEnded": return "🌙 La batalla ya terminó. Usa *!resultados* para ver el marcador final."
     return generar_mensaje_pendientes(guerra, es_automatico=False)
 
 def cmd_podio():
-    guerra = obtener_datos_guerra()
-    estado = guerra.get("state")
-    if estado == "notInWar": return "🌙 No hay guerra activa."
-    if estado == "preparation": return "🌙 La batalla está en preparación. ¡Aún no hay ataques para el podio!"
-    return generar_podio(guerra.get("clan", {}))
+    guerra_normal = obtener_guerra_normal()
+    if guerra_normal:
+        if guerra_normal.get("state") == "preparation":
+            return "🌙 La guerra está en preparación. ¡Aún no hay ataques para el podio!"
+        return generar_podio(guerra_normal.get("clan", {}))
+
+    guerras_cwl, _, _, _ = obtener_todas_guerras_cwl()
+    if guerras_cwl:
+        return generar_podio_cwl_acumulado(guerras_cwl)
+
+    return "🌙 No hay guerra ni Liga activa para armar el podio."
 
 def cmd_limpieza():
     guerra = obtener_datos_guerra()
