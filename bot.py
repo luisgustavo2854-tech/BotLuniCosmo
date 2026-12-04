@@ -2,6 +2,7 @@ import os
 import time
 import requests
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from datetime import datetime, timezone
 from dotenv import load_dotenv
@@ -19,6 +20,72 @@ CHAT_ID_GRUPO = os.getenv("CHAT_ID_GRUPO", "") # Se usa para los mensajes autón
 HEADERS = {
     "Authorization": f"Bearer {COC_TOKEN}",
     "Accept": "application/json"
+}
+
+# ==========================================
+# 📚 CATÁLOGO ACTUAL DE TROPAS (ALDEA PRINCIPAL)
+# ==========================================
+# Formato: numero: ("Nombre en menú", ["Nombre exacto en API Supercell"])
+CATALOGO_TROPAS = {
+    "1": {
+        "titulo": "🟣 TROPAS DE ELIXIR",
+        "tropas": {
+            "1":  ("Bárbaro ⚡Súper", ["Barbarian"]),
+            "2":  ("Arquera ⚡Súper", ["Archer"]),
+            "3":  ("Gigante ⚡Súper", ["Giant"]),
+            "4":  ("Duende ⚡Furtivo", ["Goblin"]),
+            "5":  ("Rompemuros ⚡Súper", ["Wall Breaker"]),
+            "6":  ("Globo ⚡Cohete", ["Balloon"]),
+            "7":  ("Mago ⚡Súper", ["Wizard"]),
+            "8":  ("Curandera", ["Healer"]),
+            "9":  ("Dragón ⚡Súper", ["Dragon"]),
+            "10": ("P.E.K.K.A", ["P.E.K.K.A"]),
+            "11": ("Bebé Dragón ⚡Infernal", ["Baby Dragon"]),
+            "12": ("Minero ⚡Súper", ["Miner"]),
+            "13": ("Dragón Eléctrico", ["Electro Dragon"]),
+            "14": ("Yeti ⚡Súper", ["Yeti"]),
+            "15": ("Montadragones", ["Dragon Rider"]),
+            "16": ("Titán Eléctrico", ["Electro Titan"]),
+            "17": ("Montarraíces", ["Root Rider"]),
+            "18": ("Lanzador", ["Thrower"]),
+            "19": ("Gólem de Meteorito", ["Meteor Golem"]),
+        }
+    },
+    "2": {
+        "titulo": "⚫ TROPAS DE ELIXIR NEGRO",
+        "tropas": {
+            "1":  ("Esbirro ⚡Súper", ["Minion"]),
+            "2":  ("Montapuercos ⚡Súper", ["Hog Rider"]),
+            "3":  ("Valquiria ⚡Súper", ["Valkyrie"]),
+            "4":  ("Gólem", ["Golem"]),
+            "5":  ("Bruja ⚡Súper", ["Witch"]),
+            "6":  ("Sabueso de Lava ❄️Hielo", ["Lava Hound"]),
+            "7":  ("Lanzarrocas ⚡Súper", ["Bowler"]),
+            "8":  ("Gólem de Hielo", ["Ice Golem"]),
+            "9":  ("Cazadora de Héroes", ["Headhunter"]),
+            "10": ("Aprendiz de Centinela", ["Apprentice Warden"]),
+            "11": ("Druida", ["Druid"]),
+            "12": ("Horno", ["Furnace"]),
+            "13": ("Bruja de Ruinas", ["Ruin Witch"]),
+        }
+    },
+    "3": {
+        "titulo": "🛡️ SQUADS (ESCUADRONES)",
+        "tropas": {
+            "1":  ("Barch Squad", ["Barch Squad"]),
+            "2":  ("Giant Wizard Squad", ["Giant Wizard Squad"]),
+            "3":  ("Wall Breaker Squad", ["Wall Breaker Squad"]),
+            "4":  ("Minion Squad", ["Minion Squad"]),
+            "5":  ("Balloon Squad", ["Balloon Squad"]),
+            "6":  ("Golem Witch Squad", ["Golem Witch Squad"]),
+            "7":  ("Hog Rider Squad", ["Hog Rider Squad"]),
+            "8":  ("Miner Squad", ["Miner Squad"]),
+            "9":  ("Healer Squad", ["Healer Squad"]),
+            "10": ("P.E.K.K.A Titan Squad", ["P.E.K.K.A Titan Squad"]),
+            "11": ("Dragons Squad", ["Dragons Squad", "Dragon Squad"]),
+            "12": ("Baby Dragon Squad", ["Baby Dragon Squad"]),
+        }
+    }
 }
 
 # ==========================================
@@ -110,6 +177,129 @@ def calcular_tiempo(fecha_coc):
         horas, resto = divmod(restante.total_seconds(), 3600)
         return f"{int(horas)}h {int(resto // 60)}m"
     except: return "Desconocido"
+
+# ==========================================
+# 🔍 BUSCADOR DE NIVEL DE TROPAS DEL CLAN
+# ==========================================
+
+def generar_menu_tropas_principal():
+    msg = "📚 *MENÚ DE TROPAS DE LUNI* 📚\n"
+    msg += "━━━━━━━━━━━━━━━━━\n\n"
+    msg += "Elige una categoría para ver su lista:\n\n"
+    msg += "1️⃣ *!tropas 1* — 🟣 Tropas de Elixir\n"
+    msg += "2️⃣ *!tropas 2* — ⚫ Tropas de Elixir Negro\n"
+    msg += "3️⃣ *!tropas 3* — 🛡️ Squads (Escuadrones)\n\n"
+    msg += "💡 *Búsqueda directa:*\n"
+    msg += "Usa *!tropas <categoría> <número>*\n"
+    msg += "Ejemplo: `!tropas 2 6` (Sabueso de Lava / Hielo)\n"
+    msg += "_(Las Supertropas comparten el nivel de su tropa base)_"
+    return msg
+
+def generar_menu_categoria(cat):
+    info = CATALOGO_TROPAS[cat]
+    msg = f"*{info['titulo']}*\n"
+    msg += "━━━━━━━━━━━━━━━━━\n\n"
+    for num, (nombre_es, _) in info["tropas"].items():
+        msg += f"*{num}.* {nombre_es}\n"
+    msg += f"\n💡 Escribe *!tropas {cat} <número>* para ver quién la tiene subida.\n"
+    msg += f"Ejemplo: `!tropas {cat} 1`"
+    return msg
+
+def consultar_tropa_jugador(miembro, api_names):
+    tag = miembro.get("tag", "").replace("#", "")
+    res = consultar_api_coc(f"players/%23{tag}")
+    if not res or res.status_code != 200:
+        return None
+    datos = res.json()
+    for t in datos.get("troops", []):
+        if t.get("village") == "home" and t.get("name") in api_names:
+            return {
+                "nombre": datos.get("name", miembro.get("name", "?")),
+                "nivel": t.get("level", 0),
+                "max_nivel": t.get("maxLevel", 0)
+            }
+    return {"nombre": datos.get("name", miembro.get("name", "?")), "nivel": 0, "max_nivel": 0}
+
+def buscar_nivel_tropa_clan(cat, num):
+    nombre_es, api_names = CATALOGO_TROPAS[cat]["tropas"][num]
+
+    res_miembros = consultar_api_coc(f"clans/%23{TAG_CLAN}/members")
+    if not res_miembros or res_miembros.status_code != 200:
+        return "⚠️ No pude obtener la lista de miembros del clan en este momento."
+
+    miembros = res_miembros.json().get("items", [])
+    if not miembros:
+        return "🌙 No se encontraron miembros en el clan."
+
+    # Consulta en paralelo para que responda en pocos segundos sin saturar Render
+    resultados = []
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futuros = [executor.submit(consultar_tropa_jugador, m, api_names) for m in miembros]
+        for f in futuros:
+            dato = f.result()
+            if dato:
+                resultados.append(dato)
+
+    max_nivel = max((r["max_nivel"] for r in resultados), default=0)
+    if max_nivel == 0:
+        return f"🌙 Ningún miembro del clan tiene desbloqueada *{nombre_es}* todavía."
+
+    # Últimos 5 niveles (ej: max 9 -> muestra 9, 8, 7, 6, 5)
+    nivel_minimo = max(1, max_nivel - 4)
+
+    por_nivel = {}
+    omitidos = 0
+    for r in resultados:
+        nv = r["nivel"]
+        if nv >= nivel_minimo:
+            por_nivel.setdefault(nv, []).append(r["nombre"])
+        else:
+            omitidos += 1
+
+    msg = f"🔍 *{nombre_es.upper()}*\n"
+    msg += f"📊 Top niveles (Nv. {max_nivel} al {nivel_minimo})\n"
+    msg += "━━━━━━━━━━━━━━━━━\n\n"
+
+    if not por_nivel:
+        msg += f"Nadie en el clan la tiene en nivel {nivel_minimo} o superior.\n"
+    else:
+        for nv in range(max_nivel, nivel_minimo - 1, -1):
+            jugadores = sorted(por_nivel.get(nv, []), key=lambda s: s.lower())
+            if not jugadores:
+                continue
+            etiqueta = f"🔥 *Nivel {nv} (MAX)*" if nv == max_nivel else f"🔹 *Nivel {nv}*"
+            msg += f"{etiqueta} ({len(jugadores)})\n"
+            for j in jugadores:
+                msg += f"• {j}\n"
+            msg += "\n"
+
+    if omitidos > 0:
+        msg += f"_({omitidos} miembros tienen nivel menor a {nivel_minimo} o sin desbloquear)_"
+
+    return msg.strip()
+
+def cmd_tropas(comando):
+    partes = comando.split()
+    
+    # Solo "!tropas" -> Menú principal
+    if len(partes) == 1:
+        return generar_menu_tropas_principal()
+
+    cat = partes[1]
+    if cat not in CATALOGO_TROPAS:
+        return "❌ Categoría inválida. Usa *!tropas 1* (Elixir), *!tropas 2* (Oscuro) o *!tropas 3* (Squads)."
+
+    # "!tropas 1" -> Lista de la categoría
+    if len(partes) == 2:
+        return generar_menu_categoria(cat)
+
+    # "!tropas 2 6" -> Búsqueda en todo el clan
+    num = partes[2]
+    if num not in CATALOGO_TROPAS[cat]["tropas"]:
+        total = len(CATALOGO_TROPAS[cat]["tropas"])
+        return f"❌ Número inválido para esta categoría. Elige un número del *1 al {total}* (usa `!tropas {cat}` para ver la lista)."
+
+    return buscar_nivel_tropa_clan(cat, num)
 
 # ==========================================
 # 📊 FUNCIONES DE FORMATO Y ESTRATEGIA
@@ -537,13 +727,14 @@ def procesar_mensajes():
                         print(f"➤ Comando leído: {comando}")
                         if comando in ["!time", "!tiempo"]: enviar_whatsapp(chat_id, cmd_time())
                         elif comando == "!guerra": enviar_whatsapp(chat_id, cmd_guerra())
-                        elif comando == "!cwl": enviar_whatsapp(chat_id, cmd_cwl()) # <--- NUEVO COMANDO
+                        elif comando == "!cwl": enviar_whatsapp(chat_id, cmd_cwl())
                         elif comando == "!resultados": enviar_whatsapp(chat_id, cmd_resultados())
                         elif comando == "!ataques": enviar_whatsapp(chat_id, cmd_ataques())
                         elif comando == "!podio": enviar_whatsapp(chat_id, cmd_podio())
                         elif comando == "!limpieza": enviar_whatsapp(chat_id, cmd_limpieza())
                         elif comando == "!rival": enviar_whatsapp(chat_id, cmd_rival())
                         elif comando == "!historial": enviar_whatsapp(chat_id, cmd_historial())
+                        elif comando == "!tropas" or comando.startswith("!tropas "): enviar_whatsapp(chat_id, cmd_tropas(comando))
                         elif comando == "!ip": enviar_whatsapp(chat_id, f"🌐 Mi IP local es: {requests.get('https://api.ipify.org').text}")
                         elif comando.startswith("!token "):
                             nuevo_token = texto.replace("!token ", "").strip()
