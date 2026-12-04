@@ -1,8 +1,5 @@
 import os
-import re
 import time
-import random
-import unicodedata
 import requests
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -21,7 +18,7 @@ GREEN_API_URL = os.getenv("GREEN_API_URL", "https://7107.api.greenapi.com/waInst
 CHAT_ID_GRUPO = os.getenv("CHAT_ID_GRUPO", "") # Se usa para los mensajes autónomos
 
 # IA Gemini (para !cosmo y comentarios de ataques)
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip().strip('"').strip("'")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest").strip()
 
 HEADERS = {
@@ -112,7 +109,7 @@ def mantener_vivo():
     httpd.serve_forever()
 
 # ==========================================
-# 🧠 MEMORIA DEL VIGILANTE Y CACHÉS
+# 🧠 MEMORIA DEL VIGILANTE Y CACHÉ CWL
 # ==========================================
 BOT_INICIALIZADO = False
 GUERRA_ACTIVA_KEY = None
@@ -133,37 +130,21 @@ CWL_SEASON_ACTUAL = None
 CWL_WAR_TAGS_POR_RONDA = {}
 CWL_GUERRAS_TERMINADAS_CACHE = {}
 
-# Caché ligera de info del clan para !cosmo (se actualiza cada 10 min)
-CLAN_CACHE_DATA = None
-CLAN_CACHE_TS = 0
-CLAN_CACHE_TTL = 10 * 60
-
 ULTIMA_REVISION = 0
 INTERVALO_REVISION = 5 * 60  # Revisa cada 5 minutos
 
 # ==========================================
-# 🤖 MOTOR GEMINI (COSMO IA)
+# 🤖 CONEXIÓN DIRECTA A GEMINI (!cosmo)
 # ==========================================
-
-def normalizar_texto(texto):
-    if not texto:
-        return ""
-    sin_acentos = "".join(
-        c for c in unicodedata.normalize("NFKD", texto)
-        if not unicodedata.combining(c)
-    )
-    limpio = re.sub(r"[^a-z0-9]+", " ", sin_acentos.lower()).strip()
-    return limpio
 
 def llamar_gemini(prompt, system_instruction=None, max_tokens=1024, temperature=0.8):
     if not GEMINI_API_KEY:
-        return None, "NO_API_KEY"
+        return None, "Falta la variable GEMINI_API_KEY en Render."
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-    headers = {
-        "Content-Type": "application/json",
-        "x-goog-api-key": GEMINI_API_KEY
-    }
+    modelos = [GEMINI_MODEL]
+    if "gemini-2.5-flash" not in modelos:
+        modelos.append("gemini-2.5-flash")
+
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -174,322 +155,80 @@ def llamar_gemini(prompt, system_instruction=None, max_tokens=1024, temperature=
     if system_instruction:
         payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
 
-    try:
-        res = requests.post(url, headers=headers, json=payload, timeout=20)
-        if res.status_code != 200:
-            print(f"⚠️ Error Gemini HTTP {res.status_code}: {res.text[:200]}")
-            return None, f"HTTP_{res.status_code}"
+    # Prueba automáticamente Gemini API estándar y Vertex AI Express (para claves AQ.)
+    intentos = []
+    for m in modelos:
+        if GEMINI_API_KEY.startswith("AQ."):
+            intentos.append((f"https://aiplatform.googleapis.com/v1/publishers/google/models/{m}:generateContent", {"key": GEMINI_API_KEY}, {"Content-Type": "application/json"}))
+            intentos.append((f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent", None, {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY}))
+        else:
+            intentos.append((f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent", None, {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY}))
+            intentos.append((f"https://aiplatform.googleapis.com/v1/publishers/google/models/{m}:generateContent", {"key": GEMINI_API_KEY}, {"Content-Type": "application/json"}))
 
-        data = res.json()
-        partes = (
-            data.get("candidates", [{}])[0]
-            .get("content", {})
-            .get("parts", [])
-        )
-        textos = [p.get("text", "") for p in partes if "text" in p and not p.get("thought")]
-        respuesta = "".join(textos).strip()
-        if respuesta:
-            return respuesta, None
-        return None, "EMPTY"
-    except Exception as e:
-        print(f"⚠️ Excepción llamando a Gemini: {e}")
-        return None, "EXCEPTION"
+    ultimo_error = "Sin respuesta"
+    for url, params, headers in intentos:
+        try:
+            res = requests.post(url, params=params, headers=headers, json=payload, timeout=20)
+            if res.status_code == 200:
+                data = res.json()
+                partes = (
+                    data.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [])
+                )
+                textos = [p.get("text", "") for p in partes if "text" in p and not p.get("thought")]
+                respuesta = "".join(textos).strip()
+                if respuesta:
+                    return respuesta, None
+                ultimo_error = "Respuesta vacía de Gemini"
+            else:
+                detalle = ""
+                try:
+                    detalle = res.json().get("error", {}).get("message", "")[:120]
+                except:
+                    detalle = res.text[:120]
+                ultimo_error = f"HTTP {res.status_code}: {detalle}"
+                print(f"⚠️ Error Gemini ({url}): {ultimo_error}")
+        except Exception as e:
+            ultimo_error = f"Error de red: {str(e)[:100]}"
+            print(f"⚠️ Excepción Gemini: {e}")
 
-def generar_comentario_local(atacante, defensor, estrellas, dest, duracion):
-    nombre = atacante.get("name", "Guerrero")
-    th_atk = atacante.get("townhallLevel", 0)
-    th_def = defensor.get("townhallLevel", 0)
-    dif_th = th_def - th_atk
-    mins, segs = divmod(int(duracion), 60)
-    tiempo_txt = f"{mins}m {segs}s"
-
-    if estrellas == 3:
-        if dif_th >= 1:
-            return random.choice([
-                f"¡Locura total! Un TH{th_atk} borrando a un TH{th_def} del mapa. ¡Qué clase, {nombre}!",
-                f"Sin miedo a nada: {nombre} subió contra un TH{th_def} y lo dejó en cenizas. 🔥",
-                f"¡Eso merece estatua en la aldea! Pleno de TH{th_atk} a TH{th_def}."
-            ])
-        if duracion > 0 and duracion <= 110:
-            return random.choice([
-                f"¡Speedrun absoluto en {tiempo_txt}! Ni tiempo le dio de defenderse. ⚡",
-                f"¿Ataque o trámite? {nombre} barrió esa aldea en apenas {tiempo_txt}. 🚀",
-                f"¡Qué velocidad! 100% en {tiempo_txt}, pura precisión quirúrgica."
-            ])
-        if duracion >= 165:
-            return random.choice([
-                f"¡Al límite del reloj ({tiempo_txt})! Con suspenso hasta el último segundo, pero pleno al fin. 😅🔥",
-                f"¡No apto para cardíacos! {nombre} sacó el 100% sobre la bocina.",
-                f"Sufriendo hasta el final, pero las 3 estrellas se quedan en casa. 💪"
-            ])
-        return random.choice([
-            f"¡Pleno impecable de {nombre}! Tres estrellas limpias para el marcador. 🌟",
-            f"¡Aplausos! {nombre} pasó por encima de esa base y no dejó ni una choza. 🔥",
-            f"¡Excelente ataque, {nombre}! Así se aseguran las guerras. 🌙✨"
-        ])
-
-    if estrellas == 2:
-        if dest >= 95:
-            return random.choice([
-                f"¡Uy, ese {int(dest)}% duele en el alma! Faltó un suspiro para el pleno, tremendo intento {nombre}. 😭👏",
-                f"¡Casi la borra completa! Un {int(dest)}% bravísimo, la próxima cae el 100% seguro.",
-                f"A nada de las 3 estrellas ({int(dest)}%), igual sumaste oro puro para el clan. 💪"
-            ])
-        if dif_th >= 1:
-            return random.choice([
-                f"¡Muy bien jugado! Sacarle 2 estrellas y {int(dest)}% a un TH{th_def} siendo TH{th_atk} vale oro. 👏",
-                f"Gran ataque hacia arriba de {nombre}: dos estrellas muy valiosas contra un TH superior."
-            ])
-        if dest >= 75:
-            return random.choice([
-                f"¡Sólido {int(dest)}% y 2 estrellas seguras! Buen aporte al marcador, {nombre}. 👏",
-                f"Buen ataque de {nombre}, sumando estrellas firmes y buen porcentaje para el desempate."
-            ])
-        return random.choice([
-            f"¡Dos estrellas a la bolsa! Todo suma para asegurar la victoria, bien ahí {nombre}. 👍",
-            f"Se aseguraron las 2 estrellas, ¡gracias por cumplir, {nombre}! 🌙"
-        ])
-
-    if estrellas == 1:
-        if dest >= 80:
-            return random.choice([
-                f"¡Qué mala suerte con ese Ayuntamiento! {int(dest)}% de destrucción es una bestialidad, ánimo {nombre}. 💪",
-                f"Destruiste casi toda la aldea ({int(dest)}%), solo se resistió el TH. ¡La revancha viene fuerte!"
-            ])
-        return random.choice([
-            f"¡Se luchó hasta el final! Una estrella y {int(dest)}% que igual ayudan al equipo, ánimo {nombre}. 🌙",
-            f"Aldea dura esa, pero se cumplió y se sumó. ¡A sacarse la espina en el próximo ataque! 💪"
-        ])
-
-    return random.choice([
-        f"¡Ánimo {nombre}! A los mejores también les pasa un tropiezo, en el siguiente la rompes. 💪🌙",
-        f"¡No pasa nada, {nombre}! Lo importante es estar presente y atacar. ¡La revancha será tuya! 🔥"
-    ])
+    return None, ultimo_error
 
 def generar_comentario_ataque(atacante, defensor, estrellas, dest, duracion):
-    if GEMINI_API_KEY:
-        mins, segs = divmod(int(duracion), 60)
-        system_msg = (
-            "Eres Cosmo, el bot comentarista buena onda del clan Luni de Clash of Clans en WhatsApp. "
-            "Responde con UN solo comentario breve (máximo 18 palabras), natural, entretenido y en español latino. "
-            "No uses comillas, no repitas los datos como lista, usa máximo 1 o 2 emojis y mantén siempre un tono positivo."
-        )
-        prompt = (
-            f"Atacante: {atacante.get('name', 'Jugador')} (TH{atacante.get('townhallLevel', '?')}, posición #{atacante.get('mapPosition', '?')})\n"
-            f"Defensor: {defensor.get('name', 'Rival')} (TH{defensor.get('townhallLevel', '?')}, posición #{defensor.get('mapPosition', '?')})\n"
-            f"Resultado: {estrellas} estrellas, {dest}% de destrucción, duración {mins}m {segs}s."
-        )
-        texto, _ = llamar_gemini(prompt, system_instruction=system_msg, max_tokens=400, temperature=0.9)
-        if texto:
-            return texto.strip('"').strip("'").replace("\n", " ")
-
-    return generar_comentario_local(atacante, defensor, estrellas, dest, duracion)
-
-# ==========================================
-# 🔭 ASISTENTE INTELIGENTE (!cosmo)
-# ==========================================
-
-def obtener_info_clan_cached():
-    global CLAN_CACHE_DATA, CLAN_CACHE_TS
-    ahora = time.time()
-    if CLAN_CACHE_DATA and (ahora - CLAN_CACHE_TS) < CLAN_CACHE_TTL:
-        return CLAN_CACHE_DATA
-
-    res = consultar_api_coc(f"clans/%23{TAG_CLAN}")
-    if res and res.status_code == 200:
-        CLAN_CACHE_DATA = res.json()
-        CLAN_CACHE_TS = ahora
-        return CLAN_CACHE_DATA
-    return CLAN_CACHE_DATA
-
-def detectar_miembros_en_pregunta(pregunta, miembros):
-    q_norm = f" {normalizar_texto(pregunta)} "
-    palabras_comunes = {
-        "clan", "luni", "cosmo", "nivel", "tiene", "tienen", "como", "quien", "para",
-        "sobre", "cual", "guerra", "liga", "tropa", "tropas", "heroe", "heroes",
-        "rey", "reina", "dragon", "king", "dark", "lord", "master", "pro", "the"
-    }
-
-    candidatos = []
-    for m in miembros:
-        nombre = m.get("name", "")
-        m_norm = normalizar_texto(nombre)
-        if not m_norm:
-            continue
-
-        puntaje = 0
-        # Coincidencia del nombre completo normalizado (ej: "king luis" o "princess ingrid")
-        if len(m_norm) >= 3 and f" {m_norm} " in q_norm:
-            puntaje = 100 + len(m_norm)
-        else:
-            # Coincidencia por palabra distintiva del nombre (ej: "ingrid" de "Princess❀Ingrid")
-            tokens = [t for t in m_norm.split() if len(t) >= 4 and t not in palabras_comunes]
-            for tok in tokens:
-                if f" {tok} " in q_norm:
-                    puntaje = max(puntaje, 50 + len(tok))
-
-        if puntaje > 0:
-            candidatos.append((puntaje, m))
-
-    candidatos.sort(key=lambda x: x[0], reverse=True)
-    # Máximo 2 perfiles en vivo por pregunta para responder rápido
-    return [m for _, m in candidatos[:2]]
-
-def resumir_perfil_jugador_para_ia(tag_sin_hash):
-    res = consultar_api_coc(f"players/%23{tag_sin_hash}")
-    if not res or res.status_code != 200:
+    if not GEMINI_API_KEY:
         return None
-    d = res.json()
-
-    roles_es = {"leader": "Líder", "coLeader": "Colíder", "admin": "Veterano", "member": "Miembro"}
-    rol = roles_es.get(d.get("role", ""), d.get("role", "Miembro"))
-
-    lineas = [
-        f"PERFIL DE {d.get('name', '?')} ({d.get('tag', '')}):",
-        f"- Ayuntamiento: TH{d.get('townHallLevel', '?')} | Rol: {rol} | Copas: {d.get('trophies', 0)} | Estrellas de guerra: {d.get('warStars', 0)} | Donadas: {d.get('donations', 0)} / Recibidas: {d.get('donationsReceived', 0)}"
-    ]
-
-    heroes = [h for h in d.get("heroes", []) if h.get("village") == "home"]
-    if heroes:
-        h_txt = []
-        for h in heroes:
-            eqs = h.get("equipment", [])
-            eq_str = ""
-            if eqs:
-                eq_str = " [Equip: " + ", ".join(f"{e.get('name')} nv.{e.get('level')}/{e.get('maxLevel')}" for e in eqs) + "]"
-            h_txt.append(f"{h.get('name')} {h.get('level')}/{h.get('maxLevel')}{eq_str}")
-        lineas.append("- Héroes: " + " | ".join(h_txt))
-
-    tropas_home = [t for t in d.get("troops", []) if t.get("village") == "home"]
-    supertropas_activas = [t.get("name") for t in tropas_home if t.get("superTroopIsActive")]
-    if supertropas_activas:
-        lineas.append("- Supertropas activas ahora: " + ", ".join(supertropas_activas))
-
-    tropas_txt = [f"{t.get('name')} {t.get('level')}/{t.get('maxLevel')}" for t in tropas_home if not t.get("superTroopIsActive")]
-    if tropas_txt:
-        lineas.append("- Tropas/Asedios/Mascotas: " + ", ".join(tropas_txt))
-
-    hechizos = [s for s in d.get("spells", []) if s.get("village") == "home"]
-    if hechizos:
-        lineas.append("- Hechizos: " + ", ".join(f"{s.get('name')} {s.get('level')}/{s.get('maxLevel')}" for s in hechizos))
-
-    return "\n".join(lineas)
-
-def construir_contexto_guerra_para_ia():
-    guerra = obtener_datos_guerra()
-    estado = guerra.get("state", "notInWar")
-    if estado == "notInWar":
-        return "GUERRA ACTUAL: Luni no está en guerra ni en liga en este momento."
-
-    mc, rv = guerra.get("clan", {}), guerra.get("opponent", {})
-    tipo = f"Liga CWL (Día {guerra.get('diaCWL', '?')})" if guerra.get("isCWL") else "Guerra Normal"
-    atq_perm = 1 if guerra.get("isCWL") else guerra.get("attacksPerMember", 2)
-
-    lineas = [
-        f"BATALLA ACTUAL ({tipo} — Estado: {estado}):",
-        f"- {mc.get('name', 'Luni')}: {mc.get('stars', 0)}⭐ ({mc.get('destructionPercentage', 0):.2f}%) vs {rv.get('name', 'Rival')}: {rv.get('stars', 0)}⭐ ({rv.get('destructionPercentage', 0):.2f}%)"
-    ]
-
-    if estado == "preparation":
-        lineas.append(f"- Comienza en: {calcular_tiempo(guerra.get('startTime'))}")
-    elif estado == "inWar":
-        lineas.append(f"- Termina en: {calcular_tiempo(guerra.get('endTime'))}")
-        pendientes = [
-            f"#{m.get('mapPosition')} {m.get('name')} ({atq_perm - len(m.get('attacks', []))} atq)"
-            for m in sorted(mc.get("members", []), key=lambda x: x.get("mapPosition", 999))
-            if (atq_perm - len(m.get("attacks", []))) > 0
-        ]
-        lineas.append("- Faltan por atacar: " + (", ".join(pendientes) if pendientes else "Ninguno, todos atacaron"))
-
-    if guerra.get("isCWL"):
-        guerras_cwl, _, _, _ = obtener_todas_guerras_cwl()
-        record = generar_record_cwl_linea(guerras_cwl)
-        if record:
-            lineas.append(f"- {record}")
-
-    return "\n".join(lineas)
+    mins, segs = divmod(int(duracion), 60)
+    system_msg = (
+        "Eres Cosmo, el bot del clan Luni de Clash of Clans en WhatsApp. "
+        "Haz un comentario muy breve (máximo 18 palabras), buena onda y en español latino reaccionando al ataque. Sin comillas."
+    )
+    prompt = (
+        f"Atacante: {atacante.get('name', 'Jugador')} (TH{atacante.get('townhallLevel', '?')}) vs "
+        f"Defensor: {defensor.get('name', 'Rival')} (TH{defensor.get('townhallLevel', '?')}). "
+        f"Resultado: {estrellas} estrellas, {dest}% de destrucción en {mins}m {segs}s."
+    )
+    texto, _ = llamar_gemini(prompt, system_instruction=system_msg, max_tokens=300, temperature=0.9)
+    if texto:
+        return texto.strip('"').strip("'").replace("\n", " ")
+    return None
 
 def cmd_cosmo(texto_original):
-    pregunta = texto_original[6:].strip()  # Quita "!cosmo" conservando mayúsculas/acentos
-
+    pregunta = texto_original[6:].strip()
     if not pregunta:
-        return (
-            "🔭 *¡Hola! Soy Cosmo, el bot oficial de Luni.*\n\n"
-            "Pregúntame lo que quieras sobre Clash of Clans o sobre el clan usando *!cosmo <tu pregunta>*.\n\n"
-            "💡 *Ejemplos:*\n"
-            "• `!cosmo qué nivel tiene King Luis de dragones y héroes?`\n"
-            "• `!cosmo cuántos TH16 hay en Luni?`\n"
-            "• `!cosmo cómo vamos en la liga y quién falta atacar?`\n"
-            "• `!cosmo qué ejército recomiendas para TH14?`"
-        )
-
-    if not GEMINI_API_KEY:
-        return "🔭 Aún no tengo configurada mi variable *GEMINI_API_KEY* en Render para responder preguntas con IA."
-
-    bloques_contexto = []
-    clan_data = obtener_info_clan_cached()
-    miembros = []
-
-    if clan_data:
-        miembros = clan_data.get("memberList", [])
-        roles_corto = {"leader": "Líder", "coLeader": "Colíder", "admin": "Vet", "member": "Miembro"}
-        resumen_clan = (
-            f"DATOS DEL CLAN LUNI:\n"
-            f"- Nombre: {clan_data.get('name', 'Luni')} | Nivel: {clan_data.get('clanLevel', '?')} | "
-            f"Miembros: {clan_data.get('members', len(miembros))}/50 | Liga CWL: {clan_data.get('warLeague', {}).get('name', '?')} | "
-            f"Racha de victorias: {clan_data.get('warWinStreak', 0)} | Victorias totales: {clan_data.get('warWins', 0)}\n"
-            f"- Lista de integrantes:\n"
-        )
-        lista_m = [
-            f"  • {m.get('name')} (TH{m.get('townHallLevel', '?')}, {roles_corto.get(m.get('role'), 'Miembro')}, {m.get('trophies', 0)} copas, don:{m.get('donations', 0)}/rec:{m.get('donationsReceived', 0)})"
-            for m in miembros
-        ]
-        bloques_contexto.append(resumen_clan + "\n".join(lista_m))
-
-    # 1. Detectar si preguntan por algún miembro del clan y cargar su perfil completo en vivo
-    if miembros:
-        encontrados = detectar_miembros_en_pregunta(pregunta, miembros)
-        for m in encontrados:
-            tag = m.get("tag", "").replace("#", "")
-            perfil_txt = resumir_perfil_jugador_para_ia(tag)
-            if perfil_txt:
-                bloques_contexto.append(perfil_txt)
-
-    # 2. Si preguntan sobre guerra / liga / ataques / rival, inyectar contexto de batalla
-    q_norm = normalizar_texto(pregunta)
-    palabras_guerra = [
-        "guerra", "cwl", "liga", "ataque", "atacar", "atacado", "estrella", "estrellas",
-        "podio", "rival", "enemigo", "ganando", "perdiendo", "falta", "faltan",
-        "pendiente", "pendientes", "limpieza", "marcador", "tiempo", "ronda"
-    ]
-    if any(p in q_norm for p in palabras_guerra):
-        bloques_contexto.append(construir_contexto_guerra_para_ia())
+        pregunta = "Preséntate brevemente como Cosmo, el bot del clan Luni."
 
     system_msg = (
-        "Eres Cosmo 🔭, el bot oficial de inteligencia artificial del clan Luni de Clash of Clans en WhatsApp. "
-        "Te autoreconoces con orgullo como Cosmo, el bot de Luni. "
-        "Hablas en español latino, con buena onda, un toque ingenioso y directo. "
-        "Formato WhatsApp: usa *negritas* con un solo asterisco (nunca **doble** ni encabezados ##), respuestas claras y concisas.\n"
-        "Reglas estrictas:\n"
-        "1. Si el usuario pregunta por niveles de tropas, héroes, equipamiento, donaciones o estado de guerra de alguien de Luni, "
-        "USA EXCLUSIVAMENTE los datos reales entregados en el bloque de CONTEXTO EN VIVO. Nunca inventes niveles ni estadísticas.\n"
-        "2. Los nombres de tropas/héroes/hechizos en el contexto vienen en inglés desde la API de Supercell; tradúcelos de forma natural al español al responder.\n"
-        "3. Si preguntan por un jugador cuyo perfil detallado no aparece en el contexto, dilo con honestidad y sugiere escribir mejor su nombre del juego (o usar !tropas).\n"
-        "4. Si es una pregunta general de Clash of Clans (ejércitos, ataques, estrategias, mecánicas) o charla general, responde con tu conocimiento normalmente."
+        "Eres Cosmo, el bot oficial del clan Luni de Clash of Clans en WhatsApp. "
+        "Responde en español, directo y buena onda. Usa formato de WhatsApp (*negritas* con un solo asterisco)."
     )
 
-    contexto_unido = "\n\n".join(bloques_contexto) if bloques_contexto else "No se pudieron cargar datos en vivo del clan en este instante."
-    prompt = f"CONTEXTO EN VIVO DE LUNI:\n{contexto_unido}\n\nPREGUNTA DEL USUARIO:\n{pregunta}"
-
-    respuesta, error = llamar_gemini(prompt, system_instruction=system_msg, max_tokens=1024, temperature=0.7)
+    respuesta, error = llamar_gemini(pregunta, system_instruction=system_msg, max_tokens=1024, temperature=0.7)
     if respuesta:
-        # Asegura formato WhatsApp por si el modelo devuelve **negritas** de Markdown
         respuesta = respuesta.replace("**", "*")
         return f"🔭 *Cosmo:*\n{respuesta}"
 
-    if error == "HTTP_429":
-        return "🔭 Me quedé un segundo sin aliento (límite de peticiones de Gemini alcanzado). Inténtalo de nuevo en un minuto."
-    return "🔭 Tuve un problema conectando con mi cerebro de Gemini. Intenta de nuevo en unos segundos."
+    return f"🔭 No pude conectar con Gemini ({error})."
 
 # ==========================================
 # 🛠️ FUNCIONES DE SUPERCELL
@@ -1116,7 +855,7 @@ def _procesar_eventos_en_guerra(guerra, guerras_cwl=None):
     nombre_clan = mi_clan.get("name", "Luni")
     es_cwl = guerra.get("isCWL", False)
 
-    # 1. Detectar nuevos ataques y comentar
+    # 1. Detectar nuevos ataques y comentar con Gemini
     for m in mi_clan.get("members", []):
         tag = m.get("tag")
         ataques = m.get("attacks", [])
@@ -1140,9 +879,10 @@ def _procesar_eventos_en_guerra(guerra, guerras_cwl=None):
                     f"⚔️ *NUEVO ATAQUE*\n\n"
                     f"👤 {m.get('mapPosition', '?')}. {m.get('name', '?')}\n"
                     f"🎯 {defensor.get('mapPosition', '?')}. {defensor.get('name', 'Desconocido')} • {stars_str} • {dest_str}\n"
-                    f"⏱️ {mins}m {segs}s\n\n"
-                    f"💬 _{comentario}_"
+                    f"⏱️ {mins}m {segs}s"
                 )
+                if comentario:
+                    msg_atk += f"\n\n💬 _{comentario}_"
                 enviar_autonomo(msg_atk)
 
         ATAQUES_REGISTRADOS[tag] = act_len
