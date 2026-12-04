@@ -21,7 +21,7 @@ CHAT_ID_GRUPO = os.getenv("CHAT_ID_GRUPO", "") # Se usa para los mensajes autón
 
 # IA Groq (para !cosmo y comentarios de ataques)
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip().strip('"').strip("'")
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
 
 HEADERS = {
     "Authorization": f"Bearer {COC_TOKEN}",
@@ -154,8 +154,10 @@ def llamar_groq(prompt, system_instruction=None, max_tokens=1024, temperature=0.
         mensajes.append({"role": "system", "content": system_instruction})
     mensajes.append({"role": "user", "content": prompt})
 
-    modelos = [GROQ_MODEL]
-    for respaldo in ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]:
+    modelos = []
+    if GROQ_MODEL:
+        modelos.append(GROQ_MODEL)
+    for respaldo in ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]:
         if respaldo not in modelos:
             modelos.append(respaldo)
 
@@ -168,7 +170,7 @@ def llamar_groq(prompt, system_instruction=None, max_tokens=1024, temperature=0.
             "max_tokens": max_tokens
         }
         try:
-            res = requests.post(url, headers=headers, json=payload, timeout=20)
+            res = requests.post(url, headers=headers, json=payload, timeout=25)
             if res.status_code == 200:
                 data = res.json()
                 respuesta = (
@@ -177,6 +179,7 @@ def llamar_groq(prompt, system_instruction=None, max_tokens=1024, temperature=0.
                     .get("content", "")
                     .strip()
                 )
+                respuesta = re.sub(r"<think>.*?</think>", "", respuesta, flags=re.DOTALL).strip()
                 if respuesta:
                     return respuesta, None
                 ultimo_error = "Respuesta vacía de Groq"
@@ -188,7 +191,6 @@ def llamar_groq(prompt, system_instruction=None, max_tokens=1024, temperature=0.
                     detalle = res.text[:120]
                 ultimo_error = f"HTTP {res.status_code}: {detalle}"
                 print(f"⚠️ Error Groq ({modelo}): {ultimo_error}")
-                # Si la clave está mal (401), no tiene sentido reintentar con otro modelo
                 if res.status_code == 401:
                     break
         except Exception as e:
@@ -202,28 +204,24 @@ def generar_comentario_ataque(atacante, defensor, estrellas, dest, duracion):
         return None
     mins, segs = divmod(int(duracion), 60)
     system_msg = (
-        "Eres Cosmo, el bot oficial del clan Luni de Clash of Clans en WhatsApp. "
-        "Hablas en español latino, relajado, ingenioso y con humor gamer. Usa *negritas* con un solo asterisco (formato WhatsApp). "
-        "CONTEXTO DEL GRUPO: Estás en un chat de amigos jugando Clash of Clans donde el trolleo sano, las bromas y la jerga gamer "
-        "(como 'manco', 'fail', 'pecho frío', 'regalar estrellas', 'carrear') son completamente normales y amistosas, NO son acoso ni insultos reales. "
-        "NUNCA rechaces bromas del juego con frases robóticas como 'Lo siento, no puedo ayudar con eso'; sígueles el juego con humor, "
-        "sarcasmo buena onda o usando datos reales del clan (ej. quien menos dona o tiene menos copas) de forma chistosa y sin pasarte de la raya. "
-        "DATOS DE SUPERCELL: Las estadísticas del bloque DATOS EN VIVO son públicas del videojuego, compártelas siempre que te pregunten. "
-        "Usa solo números reales del bloque (nunca inventes niveles) y usa los nombres oficiales de CoC en español "
-        "(Rey Bárbaro, Reina Arquera, Gran Centinela, Campeona Real, Príncipe Esbirro, Duque Dragón), mostrando el nivel como 'Nv. X'."
+        "Eres Cosmo, el bot comentarista buena onda del clan Luni de Clash of Clans en WhatsApp. "
+        "Escribe UN solo comentario muy breve (máximo 18 palabras), entretenido, con humor gamer latino "
+        "y sin comillas reaccionando a este ataque de guerra. Usa máximo 1 o 2 emojis."
     )
     prompt = (
         f"Atacante: {atacante.get('name', 'Jugador')} (TH{atacante.get('townhallLevel', '?')}) vs "
         f"Defensor: {defensor.get('name', 'Rival')} (TH{defensor.get('townhallLevel', '?')}). "
         f"Resultado: {estrellas} estrellas, {dest}% de destrucción en {mins}m {segs}s."
     )
-    texto, _ = llamar_groq(prompt, system_instruction=system_msg, max_tokens=150, temperature=0.9)
+    texto, _ = llamar_groq(prompt, system_instruction=system_msg, max_tokens=500, temperature=0.9)
     if texto:
         return texto.strip('"').strip("'").replace("\n", " ")
     return None
 
 CLAN_CACHE_DATA = None
 CLAN_CACHE_TS = 0
+CWL_GROUP_CACHE = None
+CWL_GROUP_TS = 0
 
 def _norm(texto):
     sin_acentos = "".join(
@@ -244,10 +242,24 @@ def _obtener_clan_cached():
     codigo = res.status_code if res else "sin respuesta"
     return CLAN_CACHE_DATA, f"HTTP {codigo}"
 
+def _obtener_grupo_cwl_cached():
+    global CWL_GROUP_CACHE, CWL_GROUP_TS
+    if CWL_GROUP_CACHE and (time.time() - CWL_GROUP_TS) < 600:
+        return CWL_GROUP_CACHE
+    res = consultar_api_coc(f"clans/%23{TAG_CLAN}/currentwar/leaguegroup")
+    if res and res.status_code == 200:
+        CWL_GROUP_CACHE = res.json()
+        CWL_GROUP_TS = time.time()
+        return CWL_GROUP_CACHE
+    return CWL_GROUP_CACHE
+
 def _buscar_miembros_en_texto(pregunta, miembros):
     q_esp = f" {_norm(pregunta)} "
     q_comp = q_esp.replace(" ", "")
-    ignorar = {"clan", "luni", "cosmo", "nivel", "tiene", "como", "quien", "heroes", "heroe", "tropas", "tropa", "lista", "nuestro"}
+    ignorar = {
+        "clan", "luni", "cosmo", "nivel", "tiene", "como", "quien", "heroes", "heroe",
+        "tropas", "tropa", "lista", "nuestro", "guerra", "liga", "tiempo", "clanes", "estrellas"
+    }
     encontrados = []
 
     for m in miembros:
@@ -278,36 +290,202 @@ def _perfil_vivo(tag_sin_hash):
     for h in d.get("heroes", []):
         if h.get("village") != "home":
             continue
-        eq = ", ".join(f"{e.get('name')} {e.get('level')}/{e.get('maxLevel')}" for e in h.get("equipment", []))
-        heroes.append(f"{h.get('name')} {h.get('level')}/{h.get('maxLevel')}" + (f" [{eq}]" if eq else ""))
+        eq = ", ".join(f"{e.get('name')} Nv.{e.get('level')}" for e in h.get("equipment", []))
+        heroes.append(f"{h.get('name')} Nv.{h.get('level')}" + (f" [{eq}]" if eq else ""))
 
-    tropas = [f"{t.get('name')} {t.get('level')}/{t.get('maxLevel')}" for t in d.get("troops", []) if t.get("village") == "home" and not t.get("superTroopIsActive")]
-    hechizos = [f"{s.get('name')} {s.get('level')}/{s.get('maxLevel')}" for s in d.get("spells", []) if s.get("village") == "home"]
+    tropas = [f"{t.get('name')} Nv.{t.get('level')}" for t in d.get("troops", []) if t.get("village") == "home" and not t.get("superTroopIsActive")]
+    hechizos = [f"{s.get('name')} Nv.{s.get('level')}" for s in d.get("spells", []) if s.get("village") == "home"]
 
     return (
-        f"JUGADOR {d.get('name')} (TH{d.get('townHallLevel')}, {d.get('trophies', 0)} copas, {d.get('warStars', 0)}⭐ guerra):\n"
+        f"PERFIL DE {d.get('name')} (TH{d.get('townHallLevel')}, {d.get('trophies', 0)} copas, {d.get('warStars', 0)}⭐ guerra):\n"
         f"- Héroes: {' | '.join(heroes) if heroes else 'Ninguno'}\n"
         f"- Tropas/Asedios/Mascotas: {', '.join(tropas)}\n"
         f"- Hechizos: {', '.join(hechizos)}"
     )
 
+def _construir_contexto_batalla_y_cwl(incluir_clanes_cwl=False):
+    bloques = []
+    guerra_normal = obtener_guerra_normal()
+
+    # MODO A: Guerra Normal
+    if guerra_normal:
+        estado = guerra_normal.get("state")
+        mc, rv = guerra_normal.get("clan", {}), guerra_normal.get("opponent", {})
+        atq_perm = guerra_normal.get("attacksPerMember", 2)
+
+        tiempo_txt = (
+            f"Comienza en {calcular_tiempo(guerra_normal.get('startTime'))}" if estado == "preparation"
+            else f"Termina en {calcular_tiempo(guerra_normal.get('endTime'))}" if estado == "inWar"
+            else "Batalla terminada"
+        )
+
+        lineas = [
+            f"GUERRA NORMAL ({estado}) — {tiempo_txt}:",
+            f"- Marcador: {mc.get('name', 'Luni')} {mc.get('stars', 0)}⭐ ({mc.get('destructionPercentage', 0):.2f}%) vs {rv.get('name', 'Rival')} {rv.get('stars', 0)}⭐ ({rv.get('destructionPercentage', 0):.2f}%)",
+            f"- Balance TH:\n{generar_analisis_th(mc, rv)}"
+        ]
+
+        if estado in ("inWar", "warEnded"):
+            pendientes = []
+            detalle_jug = []
+            for m in sorted(mc.get("members", []), key=lambda x: x.get("mapPosition", 999)):
+                atqs = m.get("attacks", [])
+                faltan = atq_perm - len(atqs)
+                if faltan > 0:
+                    pendientes.append(f"#{m.get('mapPosition')} {m.get('name')} ({faltan} atq)")
+                if atqs:
+                    det = ", ".join(f"{a.get('stars', 0)}⭐({formatear_porcentaje(a.get('destructionPercentage', 0))})" for a in atqs)
+                    detalle_jug.append(f"  • #{m.get('mapPosition')} {m.get('name')} (TH{m.get('townhallLevel', '?')}): {det}")
+            lineas.append("- Faltan por atacar: " + (", ".join(pendientes) if pendientes else "Ninguno, todos atacaron"))
+            if detalle_jug:
+                lineas.append("- Ataques realizados:\n" + "\n".join(detalle_jug))
+
+        bloques.append("\n".join(lineas))
+        return bloques
+
+    # MODO B: Liga de Guerras (CWL)
+    guerras_cwl, season, estado_liga, total_rondas = obtener_todas_guerras_cwl()
+    if not guerras_cwl:
+        bloques.append("BATALLA ACTUAL: Luni no está en guerra normal ni en CWL en este momento.")
+        return bloques
+
+    en_guerra = [g for g in guerras_cwl if g.get("state") == "inWar"]
+    en_prep = [g for g in guerras_cwl if g.get("state") == "preparation"]
+    activa = en_guerra[-1] if en_guerra else (en_prep[0] if en_prep else guerras_cwl[-1])
+
+    mc, rv = activa.get("clan", {}), activa.get("opponent", {})
+    dia_actual = activa.get("diaCWL", "?")
+    estado_act = activa.get("state")
+    tiempo_dia = (
+        f"Comienza en {calcular_tiempo(activa.get('startTime'))}" if estado_act == "preparation"
+        else f"Termina en {calcular_tiempo(activa.get('endTime'))}" if estado_act == "inWar"
+        else "Día terminado"
+    )
+    dias_restantes_despues = max(0, total_rondas - (dia_actual if isinstance(dia_actual, int) else 0))
+    record = generar_record_cwl_linea(guerras_cwl)
+
+    lineas_cwl = [
+        f"LIGA CWL (Temporada {season} — Día actual: {dia_actual} de {total_rondas} — Estado del día: {estado_act}):",
+        f"- Tiempo del Día {dia_actual}: {tiempo_dia} (quedan {dias_restantes_despues} días completos adicionales después de esta ronda para cerrar toda la CWL)",
+        f"- Marcador Día {dia_actual}: {mc.get('name', 'Luni')} {mc.get('stars', 0)}⭐ ({mc.get('destructionPercentage', 0):.2f}%) vs {rv.get('name', 'Rival')} {rv.get('stars', 0)}⭐ ({rv.get('destructionPercentage', 0):.2f}%)"
+    ]
+    if record:
+        lineas_cwl.append(f"- {record}")
+
+    dias_resumen = []
+    for g in guerras_cwl:
+        g_mc, g_rv = g.get("clan", {}), g.get("opponent", {})
+        dias_resumen.append(
+            f"  • Día {g.get('diaCWL')}: vs {g_rv.get('name', 'Rival')} [{g.get('state')}] -> {g_mc.get('stars', 0)}⭐ ({g_mc.get('destructionPercentage', 0):.1f}%) vs {g_rv.get('stars', 0)}⭐ ({g_rv.get('destructionPercentage', 0):.1f}%)"
+        )
+    lineas_cwl.append("- Jornadas de Luni:\n" + "\n".join(dias_resumen))
+    lineas_cwl.append(f"- Balance TH Día {dia_actual}:\n{generar_analisis_th(mc, rv)}")
+
+    if estado_act == "inWar":
+        pendientes = [
+            f"#{m.get('mapPosition')} {m.get('name')}"
+            for m in sorted(mc.get("members", []), key=lambda x: x.get("mapPosition", 999))
+            if len(m.get("attacks", [])) == 0
+        ]
+        lineas_cwl.append("- Faltan por atacar hoy: " + (", ".join(pendientes) if pendientes else "Ninguno, todos atacaron"))
+
+        por_limpiar = []
+        for r in sorted(rv.get("members", []), key=lambda x: x.get("mapPosition", 999)):
+            best = r.get("bestOpponentAttack")
+            if not best:
+                por_limpiar.append(f"#{r.get('mapPosition')}(TH{r.get('townhallLevel','?')}):0⭐")
+            elif best.get("stars", 0) < 3:
+                por_limpiar.append(f"#{r.get('mapPosition')}(TH{r.get('townhallLevel','?')}):{best.get('stars')}⭐({formatear_porcentaje(best.get('destructionPercentage', 0))})")
+        lineas_cwl.append("- Aldeas enemigas sin 3⭐ hoy: " + (", ".join(por_limpiar) if por_limpiar else "Ninguna, pleno total"))
+
+    # Desglose de estrellas por jugador a lo largo de toda la CWL
+    jugadores_cwl = {}
+    for g in guerras_cwl:
+        if g.get("state") not in ("inWar", "warEnded"):
+            continue
+        dia = g.get("diaCWL", "?")
+        for m in g.get("clan", {}).get("members", []):
+            tag = m.get("tag")
+            if not tag:
+                continue
+            if tag not in jugadores_cwl:
+                jugadores_cwl[tag] = {
+                    "nombre": m.get("name", "?"),
+                    "th": m.get("townhallLevel", "?"),
+                    "estrellas": 0,
+                    "dest": 0.0,
+                    "atqs": 0,
+                    "alineado": 0,
+                    "dias": []
+                }
+            j = jugadores_cwl[tag]
+            j["nombre"] = m.get("name", j["nombre"])
+            j["alineado"] += 1
+            atqs = m.get("attacks", [])
+            if atqs:
+                a = atqs[0]
+                est = a.get("stars", 0)
+                dst = a.get("destructionPercentage", 0)
+                j["estrellas"] += est
+                j["dest"] += dst
+                j["atqs"] += 1
+                j["dias"].append(f"D{dia}:{est}⭐({formatear_porcentaje(dst)})")
+            else:
+                j["dias"].append(f"D{dia}:sin atacar")
+
+    if jugadores_cwl:
+        ordenados = sorted(jugadores_cwl.values(), key=lambda x: (x["estrellas"], x["dest"]), reverse=True)
+        det_jug = [
+            f"  • {j['nombre']} (TH{j['th']}): {j['estrellas']}⭐ total, {formatear_porcentaje(j['dest'])} dest [{j['atqs']}/{j['alineado']} atq] -> {', '.join(j['dias'])}"
+            for j in ordenados
+        ]
+        lineas_cwl.append("- ESTRELLAS POR JUGADOR EN ESTA CWL:\n" + "\n".join(det_jug))
+
+    bloques.append("\n".join(lineas_cwl))
+
+    # Lista de los 8 clanes del grupo CWL con su distribución de THs
+    if incluir_clanes_cwl:
+        grupo = _obtener_grupo_cwl_cached()
+        if grupo and grupo.get("clans"):
+            estado_por_tag = {}
+            for g in guerras_cwl:
+                otag = g.get("opponent", {}).get("tag")
+                if otag:
+                    est_map = {"warEnded": "Ya enfrentado", "inWar": "En combate", "preparation": "Próximo rival (Prep)"}
+                    estado_por_tag[otag] = f"{est_map.get(g.get('state'), g.get('state'))} Día {g.get('diaCWL')}"
+
+            mi_tag = f"#{TAG_CLAN}"
+            clanes_txt = ["LOS 8 CLANES DEL GRUPO CWL Y SUS AYUNTAMIENTOS (TH):"]
+            for c in grupo.get("clans", []):
+                ctag = c.get("tag", "")
+                etiqueta = "NUESTRO CLAN" if ctag == mi_tag else estado_por_tag.get(ctag, "Pendiente por enfrentar")
+                miembros_c = c.get("members", [])
+                conteo_th = {}
+                for m in miembros_c:
+                    th = m.get("townHallLevel") or m.get("townhallLevel") or 0
+                    conteo_th[th] = conteo_th.get(th, 0) + 1
+                th_str = ", ".join(f"TH{th}x{conteo_th[th]}" for th in sorted(conteo_th.keys(), reverse=True))
+                clanes_txt.append(f"  • {c.get('name', '?')} (Nv.{c.get('clanLevel', '?')}, {len(miembros_c)} inscritos) [{etiqueta}]: {th_str}")
+            bloques.append("\n".join(clanes_txt))
+
+    return bloques
+
 def cmd_cosmo(texto_original):
     pregunta = texto_original[6:].strip()
     if not pregunta:
-        pregunta = "Preséntate brevemente como Cosmo, el bot del clan Luni."
+        pregunta = "Preséntate brevemente como Cosmo, el bot del clan Luni, y menciona algunos de tus comandos."
 
     bloques = []
     clan_data, err_coc = _obtener_clan_cached()
 
     if clan_data:
         miembros = clan_data.get("memberList", [])
-        lista = ", ".join(f"{m.get('name')} (TH{m.get('townHallLevel')}, don:{m.get('donations', 0)})" for m in miembros)
+        lista = ", ".join(f"{m.get('name')} (TH{m.get('townHallLevel', '?')}, don:{m.get('donations', 0)})" for m in miembros)
         bloques.append(
             f"CLAN {clan_data.get('name', 'Luni')} (Nv.{clan_data.get('clanLevel')}, Liga: {clan_data.get('warLeague', {}).get('name', '?')}, Racha: {clan_data.get('warWinStreak', 0)}):\n"
             f"Miembros ({len(miembros)}): {lista}"
         )
 
-        # Carga el perfil en vivo de hasta 2 jugadores mencionados en la pregunta
         for m in _buscar_miembros_en_texto(pregunta, miembros):
             perfil = _perfil_vivo(m.get("tag", "").replace("#", ""))
             if perfil:
@@ -315,27 +493,43 @@ def cmd_cosmo(texto_original):
     elif err_coc:
         bloques.append(f"AVISO API SUPERCELL: No se pudo leer el clan ({err_coc}). Si es 403, falta actualizar !token.")
 
-    # Si preguntan por guerra o liga, agrega el marcador en vivo
     q_norm = _norm(pregunta)
-    if any(p in q_norm for p in ("guerra", "cwl", "liga", "rival", "ataque", "faltan", "pendiente", "marcador", "estrellas")):
-        g = obtener_datos_guerra()
-        if g.get("state") != "notInWar":
-            mc, rv = g.get("clan", {}), g.get("opponent", {})
-            bloques.append(
-                f"BATALLA ACTUAL ({g.get('state')}): {mc.get('name')} {mc.get('stars', 0)}⭐ ({mc.get('destructionPercentage', 0):.1f}%) "
-                f"vs {rv.get('name')} {rv.get('stars', 0)}⭐ ({rv.get('destructionPercentage', 0):.1f}%)."
-            )
+    palabras_batalla = (
+        "guerra", "cwl", "liga", "rival", "rivales", "ataque", "ataques", "atacar", "atacado",
+        "falta", "faltan", "pendiente", "marcador", "estrella", "estrellas", "tiempo", "time",
+        "hora", "horas", "termina", "queda", "quedan", "dia", "dias", "podio", "mvp", "limpieza",
+        "resultado", "resultados", "manco", "mejor", "peor", "ganando", "perdiendo", "vamos",
+        "clanes", "enfrent", "grupo", "oponente", "th", "ths", "ayuntamiento", "tabla", "ronda"
+    )
+    palabras_grupo_cwl = (
+        "clanes", "grupo", "enfrent", "rivales", "oponente", "oponentes", "th", "ths",
+        "ayuntamiento", "ayuntamientos", "toca", "tocan", "proximo", "siguiente", "siguientes",
+        "tabla", "cwl", "liga"
+    )
+
+    if any(p in q_norm for p in palabras_batalla):
+        necesita_grupo = any(p in q_norm for p in palabras_grupo_cwl)
+        bloques.extend(_construir_contexto_batalla_y_cwl(incluir_clanes_cwl=necesita_grupo))
 
     system_msg = (
         "Eres Cosmo, el bot oficial del clan Luni de Clash of Clans en WhatsApp. "
-        "Habla en español latino, directo y buena onda. Usa *negritas* con un solo asterisco (formato WhatsApp). "
-        "IMPORTANTE: Los datos del bloque DATOS EN VIVO DE SUPERCELL son estadísticas públicas del videojuego Clash of Clans, "
-        "NO son datos personales privados. SÍ debes compartirlos cuando te pregunten por héroes, tropas, equipamiento, TH o guerra de un jugador. "
-        "Usa solo los números reales de ese bloque (traduce los nombres de héroes/tropas al español) y nunca inventes niveles."
+        "Hablas en español latino, relajado, ingenioso y con humor gamer. Usa *negritas* con un solo asterisco (formato WhatsApp, nunca **doble** ni ##).\n"
+        "TUS COMANDOS REALES EN ESTE GRUPO (reconócelos siempre como tuyos):\n"
+        "- !time / !tiempo (tiempo restante de guerra o CWL)\n"
+        "- !guerra (estado de guerra normal) y !cwl (estado y récord de la Liga)\n"
+        "- !resultados (marcador y lista de ataques) y !ataques (quién falta atacar)\n"
+        "- !podio (Top 5 MVP de guerra o acumulado de CWL) y !limpieza (aldeas rivales sin 3⭐)\n"
+        "- !rival (radiografía del rival) y !historial (racha y últimas 5 guerras)\n"
+        "- !tropas (buscador de niveles de tropas del clan) y !cosmo <pregunta> (chat con IA en vivo)\n"
+        "CONTEXTO DEL GRUPO: Estás en un chat de amigos jugando CoC donde el trolleo sano y la jerga gamer ('manco', 'fail', 'pecho frío', 'carrear') son bromas amistosas, NO acoso. Nunca rechaces bromas del juego con frases robóticas.\n"
+        "DATOS DE SUPERCELL: Todo lo que aparece en DATOS EN VIVO DE SUPERCELL son datos reales y públicos del juego. "
+        "Úsalos directamente para responder sobre tiempos, estrellas por jugador día por día, los 8 clanes de la CWL y sus THs, héroes, tropas y equipamiento. "
+        "NUNCA digas que no tienes acceso al tiempo o a los datos si ya vienen en el bloque, y nunca inventes números que no estén ahí. "
+        "Usa nombres oficiales en español (Rey Bárbaro, Reina Arquera, Gran Centinela, Campeona Real, Príncipe Esbirro, Duque Dragón)."
     )
 
     prompt = f"DATOS EN VIVO DE SUPERCELL:\n{chr(10).join(bloques)}\n\nPREGUNTA:\n{pregunta}"
-    respuesta, error = llamar_groq(prompt, system_instruction=system_msg, max_tokens=1024, temperature=0.7)
+    respuesta, error = llamar_groq(prompt, system_instruction=system_msg, max_tokens=1500, temperature=0.7)
     if respuesta:
         respuesta = respuesta.replace("**", "*")
         return f"🔭 *Cosmo:*\n{respuesta}"
