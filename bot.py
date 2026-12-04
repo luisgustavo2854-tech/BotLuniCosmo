@@ -17,9 +17,9 @@ API_TOKEN = os.getenv("API_TOKEN")
 GREEN_API_URL = os.getenv("GREEN_API_URL", "https://7107.api.greenapi.com/waInstance")
 CHAT_ID_GRUPO = os.getenv("CHAT_ID_GRUPO", "") # Se usa para los mensajes autónomos
 
-# IA Gemini (para !cosmo y comentarios de ataques)
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip().strip('"').strip("'")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest").strip()
+# IA Groq (para !cosmo y comentarios de ataques)
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip().strip('"').strip("'")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
 
 HEADERS = {
     "Authorization": f"Bearer {COC_TOKEN}",
@@ -134,53 +134,50 @@ ULTIMA_REVISION = 0
 INTERVALO_REVISION = 5 * 60  # Revisa cada 5 minutos
 
 # ==========================================
-# 🤖 CONEXIÓN DIRECTA A GEMINI (!cosmo)
+# 🤖 CONEXIÓN DIRECTA A GROQ (!cosmo)
 # ==========================================
 
-def llamar_gemini(prompt, system_instruction=None, max_tokens=1024, temperature=0.8):
-    if not GEMINI_API_KEY:
-        return None, "Falta la variable GEMINI_API_KEY en Render."
+def llamar_groq(prompt, system_instruction=None, max_tokens=1024, temperature=0.8):
+    if not GROQ_API_KEY:
+        return None, "Falta la variable GROQ_API_KEY en Render."
 
-    modelos = [GEMINI_MODEL]
-    if "gemini-2.5-flash" not in modelos:
-        modelos.append("gemini-2.5-flash")
-
-    payload = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": temperature,
-            "maxOutputTokens": max_tokens
-        }
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json"
     }
-    if system_instruction:
-        payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
 
-    # Prueba automáticamente Gemini API estándar y Vertex AI Express (para claves AQ.)
-    intentos = []
-    for m in modelos:
-        if GEMINI_API_KEY.startswith("AQ."):
-            intentos.append((f"https://aiplatform.googleapis.com/v1/publishers/google/models/{m}:generateContent", {"key": GEMINI_API_KEY}, {"Content-Type": "application/json"}))
-            intentos.append((f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent", None, {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY}))
-        else:
-            intentos.append((f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent", None, {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY}))
-            intentos.append((f"https://aiplatform.googleapis.com/v1/publishers/google/models/{m}:generateContent", {"key": GEMINI_API_KEY}, {"Content-Type": "application/json"}))
+    mensajes = []
+    if system_instruction:
+        mensajes.append({"role": "system", "content": system_instruction})
+    mensajes.append({"role": "user", "content": prompt})
+
+    modelos = [GROQ_MODEL]
+    for respaldo in ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]:
+        if respaldo not in modelos:
+            modelos.append(respaldo)
 
     ultimo_error = "Sin respuesta"
-    for url, params, headers in intentos:
+    for modelo in modelos:
+        payload = {
+            "model": modelo,
+            "messages": mensajes,
+            "temperature": temperature,
+            "max_tokens": max_tokens
+        }
         try:
-            res = requests.post(url, params=params, headers=headers, json=payload, timeout=20)
+            res = requests.post(url, headers=headers, json=payload, timeout=20)
             if res.status_code == 200:
                 data = res.json()
-                partes = (
-                    data.get("candidates", [{}])[0]
-                    .get("content", {})
-                    .get("parts", [])
+                respuesta = (
+                    data.get("choices", [{}])[0]
+                    .get("message", {})
+                    .get("content", "")
+                    .strip()
                 )
-                textos = [p.get("text", "") for p in partes if "text" in p and not p.get("thought")]
-                respuesta = "".join(textos).strip()
                 if respuesta:
                     return respuesta, None
-                ultimo_error = "Respuesta vacía de Gemini"
+                ultimo_error = "Respuesta vacía de Groq"
             else:
                 detalle = ""
                 try:
@@ -188,15 +185,18 @@ def llamar_gemini(prompt, system_instruction=None, max_tokens=1024, temperature=
                 except:
                     detalle = res.text[:120]
                 ultimo_error = f"HTTP {res.status_code}: {detalle}"
-                print(f"⚠️ Error Gemini ({url}): {ultimo_error}")
+                print(f"⚠️ Error Groq ({modelo}): {ultimo_error}")
+                # Si la clave está mal (401), no tiene sentido reintentar con otro modelo
+                if res.status_code == 401:
+                    break
         except Exception as e:
             ultimo_error = f"Error de red: {str(e)[:100]}"
-            print(f"⚠️ Excepción Gemini: {e}")
+            print(f"⚠️ Excepción Groq: {e}")
 
     return None, ultimo_error
 
 def generar_comentario_ataque(atacante, defensor, estrellas, dest, duracion):
-    if not GEMINI_API_KEY:
+    if not GROQ_API_KEY:
         return None
     mins, segs = divmod(int(duracion), 60)
     system_msg = (
@@ -208,7 +208,7 @@ def generar_comentario_ataque(atacante, defensor, estrellas, dest, duracion):
         f"Defensor: {defensor.get('name', 'Rival')} (TH{defensor.get('townhallLevel', '?')}). "
         f"Resultado: {estrellas} estrellas, {dest}% de destrucción en {mins}m {segs}s."
     )
-    texto, _ = llamar_gemini(prompt, system_instruction=system_msg, max_tokens=300, temperature=0.9)
+    texto, _ = llamar_groq(prompt, system_instruction=system_msg, max_tokens=150, temperature=0.9)
     if texto:
         return texto.strip('"').strip("'").replace("\n", " ")
     return None
@@ -223,12 +223,12 @@ def cmd_cosmo(texto_original):
         "Responde en español, directo y buena onda. Usa formato de WhatsApp (*negritas* con un solo asterisco)."
     )
 
-    respuesta, error = llamar_gemini(pregunta, system_instruction=system_msg, max_tokens=1024, temperature=0.7)
+    respuesta, error = llamar_groq(pregunta, system_instruction=system_msg, max_tokens=1024, temperature=0.7)
     if respuesta:
         respuesta = respuesta.replace("**", "*")
         return f"🔭 *Cosmo:*\n{respuesta}"
 
-    return f"🔭 No pude conectar con Gemini ({error})."
+    return f"🔭 No pude conectar con Groq ({error})."
 
 # ==========================================
 # 🛠️ FUNCIONES DE SUPERCELL
@@ -855,7 +855,7 @@ def _procesar_eventos_en_guerra(guerra, guerras_cwl=None):
     nombre_clan = mi_clan.get("name", "Luni")
     es_cwl = guerra.get("isCWL", False)
 
-    # 1. Detectar nuevos ataques y comentar con Gemini
+    # 1. Detectar nuevos ataques y comentar con Groq
     for m in mi_clan.get("members", []):
         tag = m.get("tag")
         ataques = m.get("attacks", [])
