@@ -1,4 +1,6 @@
 import os
+import re
+import unicodedata
 import time
 import requests
 import threading
@@ -213,17 +215,120 @@ def generar_comentario_ataque(atacante, defensor, estrellas, dest, duracion):
         return texto.strip('"').strip("'").replace("\n", " ")
     return None
 
+CLAN_CACHE_DATA = None
+CLAN_CACHE_TS = 0
+
+def _norm(texto):
+    sin_acentos = "".join(
+        c for c in unicodedata.normalize("NFKD", texto or "")
+        if not unicodedata.combining(c)
+    )
+    return re.sub(r"[^a-z0-9]+", " ", sin_acentos.lower()).strip()
+
+def _obtener_clan_cached():
+    global CLAN_CACHE_DATA, CLAN_CACHE_TS
+    if CLAN_CACHE_DATA and (time.time() - CLAN_CACHE_TS) < 600:
+        return CLAN_CACHE_DATA, None
+    res = consultar_api_coc(f"clans/%23{TAG_CLAN}")
+    if res and res.status_code == 200:
+        CLAN_CACHE_DATA = res.json()
+        CLAN_CACHE_TS = time.time()
+        return CLAN_CACHE_DATA, None
+    codigo = res.status_code if res else "sin respuesta"
+    return CLAN_CACHE_DATA, f"HTTP {codigo}"
+
+def _buscar_miembros_en_texto(pregunta, miembros):
+    q_esp = f" {_norm(pregunta)} "
+    q_comp = q_esp.replace(" ", "")
+    ignorar = {"clan", "luni", "cosmo", "nivel", "tiene", "como", "quien", "heroes", "heroe", "tropas", "tropa", "lista", "nuestro"}
+    encontrados = []
+
+    for m in miembros:
+        m_esp = _norm(m.get("name", ""))
+        m_comp = m_esp.replace(" ", "")
+        if not m_comp:
+            continue
+        puntaje = 0
+        if len(m_comp) >= 4 and m_comp in q_comp:
+            puntaje = 100 + len(m_comp)
+        else:
+            for tok in m_esp.split():
+                if len(tok) >= 4 and tok not in ignorar and f" {tok} " in q_esp:
+                    puntaje = max(puntaje, 50 + len(tok))
+        if puntaje > 0:
+            encontrados.append((puntaje, m))
+
+    encontrados.sort(key=lambda x: x[0], reverse=True)
+    return [m for _, m in encontrados[:2]]
+
+def _perfil_vivo(tag_sin_hash):
+    res = consultar_api_coc(f"players/%23{tag_sin_hash}")
+    if not res or res.status_code != 200:
+        return None
+    d = res.json()
+
+    heroes = []
+    for h in d.get("heroes", []):
+        if h.get("village") != "home":
+            continue
+        eq = ", ".join(f"{e.get('name')} {e.get('level')}/{e.get('maxLevel')}" for e in h.get("equipment", []))
+        heroes.append(f"{h.get('name')} {h.get('level')}/{h.get('maxLevel')}" + (f" [{eq}]" if eq else ""))
+
+    tropas = [f"{t.get('name')} {t.get('level')}/{t.get('maxLevel')}" for t in d.get("troops", []) if t.get("village") == "home" and not t.get("superTroopIsActive")]
+    hechizos = [f"{s.get('name')} {s.get('level')}/{s.get('maxLevel')}" for s in d.get("spells", []) if s.get("village") == "home"]
+
+    return (
+        f"JUGADOR {d.get('name')} (TH{d.get('townHallLevel')}, {d.get('trophies', 0)} copas, {d.get('warStars', 0)}⭐ guerra):\n"
+        f"- Héroes: {' | '.join(heroes) if heroes else 'Ninguno'}\n"
+        f"- Tropas/Asedios/Mascotas: {', '.join(tropas)}\n"
+        f"- Hechizos: {', '.join(hechizos)}"
+    )
+
 def cmd_cosmo(texto_original):
     pregunta = texto_original[6:].strip()
     if not pregunta:
         pregunta = "Preséntate brevemente como Cosmo, el bot del clan Luni."
 
+    bloques = []
+    clan_data, err_coc = _obtener_clan_cached()
+
+    if clan_data:
+        miembros = clan_data.get("memberList", [])
+        lista = ", ".join(f"{m.get('name')} (TH{m.get('townHallLevel')}, don:{m.get('donations', 0)})" for m in miembros)
+        bloques.append(
+            f"CLAN {clan_data.get('name', 'Luni')} (Nv.{clan_data.get('clanLevel')}, Liga: {clan_data.get('warLeague', {}).get('name', '?')}, Racha: {clan_data.get('warWinStreak', 0)}):\n"
+            f"Miembros ({len(miembros)}): {lista}"
+        )
+
+        # Carga el perfil en vivo de hasta 2 jugadores mencionados en la pregunta
+        for m in _buscar_miembros_en_texto(pregunta, miembros):
+            perfil = _perfil_vivo(m.get("tag", "").replace("#", ""))
+            if perfil:
+                bloques.append(perfil)
+    elif err_coc:
+        bloques.append(f"AVISO API SUPERCELL: No se pudo leer el clan ({err_coc}). Si es 403, falta actualizar !token.")
+
+    # Si preguntan por guerra o liga, agrega el marcador en vivo
+    q_norm = _norm(pregunta)
+    if any(p in q_norm for p in ("guerra", "cwl", "liga", "rival", "ataque", "faltan", "pendiente", "marcador", "estrellas")):
+        g = obtener_datos_guerra()
+        if g.get("state") != "notInWar":
+            mc, rv = g.get("clan", {}), g.get("opponent", {})
+            bloques.append(
+                f"BATALLA ACTUAL ({g.get('state')}): {mc.get('name')} {mc.get('stars', 0)}⭐ ({mc.get('destructionPercentage', 0):.1f}%) "
+                f"vs {rv.get('name')} {rv.get('stars', 0)}⭐ ({rv.get('destructionPercentage', 0):.1f}%)."
+            )
+
     system_msg = (
         "Eres Cosmo, el bot oficial del clan Luni de Clash of Clans en WhatsApp. "
-        "Responde en español, directo y buena onda. Usa formato de WhatsApp (*negritas* con un solo asterisco)."
+        "Habla en español latino, directo y buena onda. Usa *negritas* con un solo asterisco (formato WhatsApp). "
+        "IMPORTANTE: Los datos del bloque DATOS EN VIVO DE SUPERCELL son estadísticas públicas del videojuego Clash of Clans, "
+        "NO son datos personales privados. SÍ debes compartirlos cuando te pregunten por héroes, tropas, equipamiento, TH o guerra de un jugador. "
+        "Usa solo los números reales de ese bloque (traduce los nombres de héroes/tropas al español) y nunca inventes niveles."
     )
 
-    respuesta, error = llamar_groq(pregunta, system_instruction=system_msg, max_tokens=1024, temperature=0.7)
+    prompt = f"DATOS EN VIVO DE SUPERCELL:\n{chr(10).join(bloques)}\n\nPREGUNTA:\n{pregunta}"
+    respuesta, error = llamar_groq(prompt, system_instruction=system_msg, max_tokens=1024, temperature=0.7)
     if respuesta:
         respuesta = respuesta.replace("**", "*")
         return f"🔭 *Cosmo:*\n{respuesta}"
