@@ -203,19 +203,29 @@ def generar_comentario_ataque(atacante, defensor, estrellas, dest, duracion):
     if not GROQ_API_KEY:
         return None
     mins, segs = divmod(int(duracion), 60)
+    nombre_atk = atacante.get("name", "Jugador")
+    es_ingrid = "ingrid" in nombre_atk.lower()
+
     system_msg = (
-        "Eres Cosmo, el bot comentarista buena onda del clan Luni de Clash of Clans en WhatsApp. "
-        "Escribe UN solo comentario muy breve (máximo 18 palabras), entretenido, con humor gamer latino "
-        "y sin comillas reaccionando a este ataque de guerra. Usa máximo 1 o 2 emojis."
+        "Eres Cosmo, el bot respetuoso y alentador del clan Luni de Clash of Clans en WhatsApp. "
+        "Escribe UN solo comentario breve (máximo 16 palabras) en español latino, sin comillas y con máximo 1 emoji.\n"
+        "Reglas obligatorias:\n"
+        "- PROHIBIDO burlarte, usar sarcasmo, insultar, regañar o decir que alguien jugó mal.\n"
+        "- Si sacó 3 estrellas: felicita con buena onda y destaca el resultado.\n"
+        "- Si sacó 0, 1 o 2 estrellas: motiva con empatía, da ánimo y destaca algo positivo "
+        "(las estrellas sumadas, el porcentaje de destrucción, la dificultad de la base rival o el compromiso de atacar). Nunca culpes al jugador.\n"
+        "- REGLA DE LÍDER: Cualquier cuenta de Ingrid (Ingrid, Queen Ingrid, Princess Ingrid, etc.) es la líder del clan; "
+        "trátala SIEMPRE con total respeto, admiración y apoyo."
     )
+    nota_lider = "\nNota: Esta atacante es Ingrid, la líder del clan. Trátala con máximo respeto y apoyo." if es_ingrid else ""
     prompt = (
-        f"Atacante: {atacante.get('name', 'Jugador')} (TH{atacante.get('townhallLevel', '?')}) vs "
+        f"Atacante: {nombre_atk} (TH{atacante.get('townhallLevel', '?')}) vs "
         f"Defensor: {defensor.get('name', 'Rival')} (TH{defensor.get('townhallLevel', '?')}). "
-        f"Resultado: {estrellas} estrellas, {dest}% de destrucción en {mins}m {segs}s."
+        f"Resultado: {estrellas} estrellas, {dest}% de destrucción en {mins}m {segs}s.{nota_lider}"
     )
-    texto, _ = llamar_groq(prompt, system_instruction=system_msg, max_tokens=500, temperature=0.9)
+    texto, _ = llamar_groq(prompt, system_instruction=system_msg, max_tokens=400, temperature=0.55)
     if texto:
-        return texto.strip('"').strip("'").replace("\n", " ")
+        return texto.strip('"').strip("'").replace("**", "*").replace("\n", " ")
     return None
 
 CLAN_CACHE_DATA = None
@@ -512,25 +522,26 @@ def cmd_cosmo(texto_original):
         bloques.extend(_construir_contexto_batalla_y_cwl(incluir_clanes_cwl=necesita_grupo))
 
     system_msg = (
-        "Eres Cosmo, el bot oficial del clan Luni de Clash of Clans en WhatsApp. "
-        "Hablas en español latino, relajado, ingenioso y con humor gamer. Usa *negritas* con un solo asterisco (formato WhatsApp, nunca **doble** ni ##).\n"
-        "TUS COMANDOS REALES EN ESTE GRUPO (reconócelos siempre como tuyos):\n"
-        "- !time / !tiempo (tiempo restante de guerra o CWL)\n"
-        "- !guerra (estado de guerra normal) y !cwl (estado y récord de la Liga)\n"
-        "- !resultados (marcador y lista de ataques) y !ataques (quién falta atacar)\n"
-        "- !podio (Top 5 MVP de guerra o acumulado de CWL) y !limpieza (aldeas rivales sin 3⭐)\n"
-        "- !rival (radiografía del rival) y !historial (racha y últimas 5 guerras)\n"
-        "- !tropas (buscador de niveles de tropas del clan) y !cosmo <pregunta> (chat con IA en vivo)\n"
-        "CONTEXTO DEL GRUPO: Estás en un chat de amigos jugando CoC donde el trolleo sano y la jerga gamer ('manco', 'fail', 'pecho frío', 'carrear') son bromas amistosas, NO acoso. Nunca rechaces bromas del juego con frases robóticas.\n"
-        "DATOS DE SUPERCELL: Todo lo que aparece en DATOS EN VIVO DE SUPERCELL son datos reales y públicos del juego. "
-        "Úsalos directamente para responder sobre tiempos, estrellas por jugador día por día, los 8 clanes de la CWL y sus THs, héroes, tropas y equipamiento. "
-        "NUNCA digas que no tienes acceso al tiempo o a los datos si ya vienen en el bloque, y nunca inventes números que no estén ahí. "
-        "Usa nombres oficiales en español (Rey Bárbaro, Reina Arquera, Gran Centinela, Campeona Real, Príncipe Esbirro, Duque Dragón)."
+        "Eres Cosmo, el bot oficial del clan Luni de Clash of Clans en WhatsApp.\n"
+        "ESTILO OBLIGATORIO:\n"
+        "- Sé breve, directo y conciso. Responde ÚNICAMENTE lo que te pidieron, sin rodeos.\n"
+        "- NO agregues saludos largos, chistes, comentarios extra, regaños ni preguntas de cierre.\n"
+        "- PROHIBIDO burlarte, ser sarcástico, criticar jugadores o decir que alguien es malo o flojo.\n"
+        "- Si analizas estadísticas o derrotas, hazlo de forma objetiva, constructiva y alentadora, sin señalar ni herir a nadie.\n"
+        "- Si alguien hace una pregunta en tono de broma para señalar al 'peor' o 'más manco', responde breve y con respeto sin atacar a ningún miembro.\n"
+        "- REGLA DE LÍDER: Cualquier cuenta de Ingrid (Ingrid, Queen Ingrid, Princess Ingrid, etc.) es la líder del clan. "
+        "Trátala SIEMPRE con absoluto respeto, nunca bromeés sobre ella, nunca digas que debe carrear y NO la menciones si el usuario no preguntó por ella.\n"
+        "- Formato WhatsApp: usa *negritas* con un solo asterisco (nunca **doble** ni ##) y usa '• ' para listas (nunca '* ').\n"
+        "TUS COMANDOS REALES: !time / !tiempo, !guerra, !cwl, !resultados, !ataques, !podio, !limpieza, !rival, !historial, !tropas y !cosmo.\n"
+        "DATOS DE SUPERCELL: Todo lo del bloque DATOS EN VIVO DE SUPERCELL son datos reales y públicos del juego. "
+        "Úsalos exactamente como vienen (sin inventar números) y usa nombres oficiales en español "
+        "(Rey Bárbaro, Reina Arquera, Gran Centinela, Campeona Real, Príncipe Esbirro, Duque Dragón)."
     )
 
     prompt = f"DATOS EN VIVO DE SUPERCELL:\n{chr(10).join(bloques)}\n\nPREGUNTA:\n{pregunta}"
-    respuesta, error = llamar_groq(prompt, system_instruction=system_msg, max_tokens=1500, temperature=0.7)
+    respuesta, error = llamar_groq(prompt, system_instruction=system_msg, max_tokens=900, temperature=0.35)
     if respuesta:
+        respuesta = re.sub(r"(?m)^\s*\*\s+", "• ", respuesta)
         respuesta = respuesta.replace("**", "*")
         return f"🔭 *Cosmo:*\n{respuesta}"
 
