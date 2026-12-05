@@ -442,6 +442,13 @@ def _obtener_guerra_preparacion():
         return en_prep[0]
     return None
 
+def _obtener_guerra_cwl_por_dia(dia_num):
+    guerras_cwl, _, _, _ = obtener_todas_guerras_cwl()
+    for g in guerras_cwl:
+        if g.get("diaCWL") == dia_num:
+            return g
+    return None
+
 def _extraer_tags_coc(texto):
     tags = []
     # Etiquetas explícitas con # de al menos 4 caracteres (evita posiciones de guerra como #1, #15)
@@ -595,7 +602,6 @@ def _generar_analisis_tactico_rival_para_ia(nombre_clan, tag_sin_hash, miembros,
     if not miembros:
         return None
 
-    # Si no es un roster de guerra y tiene más de 30 miembros, escanea los 30 TH más altos para responder rápido
     lista_escanear = miembros
     if len(miembros) > 30:
         lista_escanear = sorted(
@@ -631,21 +637,39 @@ def _generar_analisis_tactico_rival_para_ia(nombre_clan, tag_sin_hash, miembros,
     def _contar_grupo(grupo, campo="troops"):
         res = []
         for api_n, nom_es in grupo:
-            al_max = 0
-            casi_max = 0
+            niveles = []
+            max_global = 0
             for p in perfiles:
                 dato = p.get(campo, {}).get(api_n)
-                if not dato or dato[1] <= 0:
+                if not dato or dato[0] <= 0 or dato[1] <= 0:
                     continue
                 nv, mx = dato
-                if nv >= mx:
-                    al_max += 1
-                elif (mx - nv) == 1:
-                    casi_max += 1
-            if al_max > 0 or casi_max > 0:
-                res.append((al_max, casi_max, nom_es))
-        res.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                niveles.append(nv)
+                if mx > max_global:
+                    max_global = mx
+            if not niveles or max_global <= 0:
+                continue
+            mayor_nv = max(niveles)
+            al_max = sum(1 for nv in niveles if nv >= max_global)
+            cerca_max = sum(1 for nv in niveles if (max_global - nv) == 1)
+            en_mayor = sum(1 for nv in niveles if nv == mayor_nv)
+            en_menos_1 = sum(1 for nv in niveles if nv == (mayor_nv - 1))
+            en_top_clan = en_mayor + en_menos_1
+            ratio = round(mayor_nv / max_global, 3)
+            res.append((al_max, cerca_max, ratio, en_top_clan, mayor_nv, max_global, en_mayor, en_menos_1, nom_es))
+        res.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
         return res
+
+    def _formatear_grupo(items, limite=6):
+        partes = []
+        for al_max, cerca_max, _, _, mayor_nv, max_global, en_mayor, en_menos_1, nom_es in items[:limite]:
+            if al_max > 0:
+                extra = f", {cerca_max} en Nv.{mayor_nv - 1}" if cerca_max > 0 else ""
+                partes.append(f"{nom_es} [Nv.{mayor_nv}/{max_global}: {al_max} al máx{extra}]")
+            else:
+                extra = f", {en_menos_1} en Nv.{mayor_nv - 1}" if en_menos_1 > 0 else ""
+                partes.append(f"{nom_es} [hasta Nv.{mayor_nv}/{max_global}: {en_mayor} en Nv.{mayor_nv}{extra}]")
+        return ", ".join(partes)
 
     aire = _contar_grupo(TROPAS_META_AIRE, "troops")
     tierra = _contar_grupo(TROPAS_META_TIERRA, "troops")
@@ -656,21 +680,18 @@ def _generar_analisis_tactico_rival_para_ia(nombre_clan, tag_sin_hash, miembros,
     st_str = ", ".join(f"{k} x{v}" for k, v in st_orden[:8]) if st_orden else "Ninguna activa en este momento"
 
     lineas = [
-        f"ANÁLISIS TÁCTICO DE TROPAS DE {nombre_clan} (#{tag_sin_hash}) [{etiqueta_roster} — {total} cuentas escaneadas]:",
+        f"ANÁLISIS TÁCTICO REAL DE TROPAS DE {nombre_clan} (#{tag_sin_hash}) [{etiqueta_roster} — {total} cuentas escaneadas]:",
         f"- Distribución TH escaneada: {th_str}",
-        f"- Cuentas casi 100% maxeadas en tropas meta: {maxeados_generales}/{total}",
+        f"- Cuentas casi 100% maxeadas en tropas meta (máximo global): {maxeados_generales}/{total}",
         f"- Supertropas activas ahora mismo: {st_str}"
     ]
 
     if aire:
-        aire_str = ", ".join(f"{n} ({m} al máx, {c} a -1)" for m, c, n in aire[:6])
-        lineas.append(f"- Tropas AÉREAS más subidas: {aire_str}")
+        lineas.append(f"- Tropas AÉREAS más altas: {_formatear_grupo(aire, 6)}")
     if tierra:
-        tierra_str = ", ".join(f"{n} ({m} al máx, {c} a -1)" for m, c, n in tierra[:8])
-        lineas.append(f"- Tropas TERRESTRES más subidas: {tierra_str}")
+        lineas.append(f"- Tropas TERRESTRES más altas: {_formatear_grupo(tierra, 8)}")
     if hechizos:
-        h_str = ", ".join(f"{n} ({m} al máx, {c} a -1)" for m, c, n in hechizos[:6])
-        lineas.append(f"- Hechizos tácticos destacados: {h_str}")
+        lineas.append(f"- Hechizos tácticos más altos: {_formatear_grupo(hechizos, 6)}")
 
     return "\n".join(lineas)
 
@@ -702,7 +723,8 @@ def _buscar_miembros_en_texto(pregunta, miembros):
         "clan", "luni", "cosmo", "nivel", "tiene", "como", "quien", "heroes", "heroe",
         "tropas", "tropa", "lista", "nuestro", "guerra", "liga", "tiempo", "clanes", "estrellas",
         "enemigo", "rival", "oponente", "dragon", "king", "queen", "dark", "lord", "master",
-        "castillo", "castillos", "manana", "siguiente", "preparacion", "ataque", "atacan"
+        "castillo", "castillos", "manana", "siguiente", "preparacion", "ataque", "atacan",
+        "actual", "altas", "niveles", "entonces", "darme", "puedes"
     }
     encontrados = []
 
@@ -829,7 +851,6 @@ def _construir_contexto_batalla_y_cwl(incluir_clanes_cwl=False):
     lineas_cwl.append("- Jornadas de Luni:\n" + "\n".join(dias_resumen))
     lineas_cwl.append(f"- Balance TH alineados hoy (Día {dia_actual}):\n{generar_analisis_th(mc, rv)}")
 
-    # Si también hay un día siguiente ya en preparación, incluir sus datos y balance de TH
     if en_prep and en_prep[0] is not activa:
         p_war = en_prep[0]
         p_mc, p_rv = p_war.get("clan", {}), p_war.get("opponent", {})
@@ -939,14 +960,14 @@ def cmd_cosmo(texto_original, chat_id="default"):
     historial, ultimo_user_msg = _obtener_historial_cosmo(chat_id)
     q_tokens = set(q_norm.split())
 
-    # Detectar si es una repregunta o corrección del turno anterior para reinyectar datos en vivo relevantes
     pistas_seguimiento = (
         "equivoc", "error", "corrig", "revisa", "verifica", "seguro", "mal",
         "y sus", "y su", "y los", "y las", "y el", "y la", "y de", "y en",
-        "ese", "esa", "esos", "esas", "ellos", "tambien", "entonces", "ademas", "pero"
+        "ese", "esa", "esos", "esas", "ellos", "tambien", "entonces", "ademas", "pero",
+        "del dia actual", "las de hoy", "los de hoy", "de hoy", "de manana"
     )
     es_seguimiento = bool(ultimo_user_msg) and (
-        len(q_tokens) <= 6 or any(p in q_norm for p in pistas_seguimiento)
+        len(q_tokens) <= 8 or any(p in q_norm for p in pistas_seguimiento)
     )
     texto_deteccion = f"{ultimo_user_msg} {pregunta}" if es_seguimiento else pregunta
     q_det_norm = _norm(texto_deteccion)
@@ -961,7 +982,7 @@ def cmd_cosmo(texto_original, chat_id="default"):
     elif err_coc:
         bloques.append(f"AVISO API SUPERCELL: No se pudo leer Luni ({err_coc}). Si es 403, falta actualizar !token.")
 
-    # 2. Determinar clan objetivo (por #TAG, rival de mañana/preparación, clan de CWL, rival actual o Luni)
+    # 2. Determinar clan objetivo (por #TAG, día CWL específico, mañana/preparación, clan de CWL, rival actual o Luni)
     clan_objetivo_data = clan_luni
     clan_objetivo_tag = TAG_CLAN
     clan_objetivo_nombre = clan_luni.get("name", "Luni") if clan_luni else "Luni"
@@ -992,53 +1013,77 @@ def cmd_cosmo(texto_original, chat_id="default"):
             else:
                 bloques.append(f"AVISO CONSULTA #{tag}: No se encontró clan ni jugador con esa etiqueta ({err_ext}).")
 
-    pide_manana = any(
-        f in q_norm for f in (
-            "manana", "dia siguiente", "siguiente dia", "proximo dia",
-            "proxima guerra", "proximo rival", "siguiente rival", "proximo clan",
-            "siguiente clan", "en preparacion", "preparacion", "proximo enfrentamiento"
-        )
+    # Detectar referencia temporal en la pregunta actual (prioridad sobre el turno anterior)
+    pide_hoy = any(f in q_norm for f in ("hoy", "dia actual", "actual", "ahora", "en curso", "esta guerra", "este dia"))
+    m_dia = re.search(r"\b(?:dia|jornada|ronda)\s+(\d)\b", q_norm)
+    dia_especifico = int(m_dia.group(1)) if m_dia else None
+
+    frases_manana = (
+        "manana", "dia siguiente", "siguiente dia", "proximo dia",
+        "proxima guerra", "proximo rival", "siguiente rival", "proximo clan",
+        "siguiente clan", "en preparacion", "preparacion", "proximo enfrentamiento"
     )
-    if not pide_manana and es_seguimiento and "hoy" not in q_tokens:
-        pide_manana = any(
-            f in q_det_norm for f in (
-                "manana", "dia siguiente", "siguiente dia", "proximo rival",
-                "siguiente rival", "proximo clan", "siguiente clan", "preparacion"
-            )
-        )
+    pide_manana = any(f in q_norm for f in frases_manana)
+
+    if es_seguimiento and not pide_hoy and not dia_especifico and not pide_manana:
+        m_dia_prev = re.search(r"\b(?:dia|jornada|ronda)\s+(\d)\b", _norm(ultimo_user_msg))
+        if m_dia_prev:
+            dia_especifico = int(m_dia_prev.group(1))
+        elif any(f in _norm(ultimo_user_msg) for f in frases_manana):
+            pide_manana = True
 
     menciona_rival = bool(
         q_det_tokens & {"enemigo", "enemigos", "rival", "rivales", "oponente", "oponentes", "contrario"}
     )
 
-    # 2a. Si pregunta por el día siguiente / preparación
+    def _seleccionar_rival_de_guerra(guerra_obj, etiqueta_prefix, cache_suf):
+        nonlocal clan_objetivo_data, clan_objetivo_tag, clan_objetivo_nombre
+        nonlocal miembros_objetivo_scouting, etiqueta_scouting, cache_suffix_scouting
+        rv = guerra_obj.get("opponent", {})
+        rv_tag = rv.get("tag", "").replace("#", "").upper()
+        if not rv_tag:
+            return []
+        c_rv, _ = _obtener_clan_por_tag_cached(rv_tag)
+        if c_rv:
+            bloques.append(_resumir_clan_para_ia(c_rv, etiqueta=etiqueta_prefix))
+            clan_objetivo_data = c_rv
+        clan_objetivo_tag = rv_tag
+        clan_objetivo_nombre = rv.get("name", c_rv.get("name", "Rival") if c_rv else "Rival")
+        rv_alineados = rv.get("members", [])
+        if rv_alineados:
+            miembros_objetivo_scouting = rv_alineados
+            etiqueta_scouting = f"Alineados ({etiqueta_prefix})"
+            cache_suffix_scouting = cache_suf
+        elif c_rv:
+            miembros_objetivo_scouting = c_rv.get("memberList", [])
+            etiqueta_scouting = f"Miembros ({etiqueta_prefix})"
+            cache_suffix_scouting = ""
+        return rv_alineados
+
+    # 2a. Si pidió un día específico de la CWL (ej. "día 4")
+    if clan_objetivo_tag == TAG_CLAN and dia_especifico:
+        g_dia = _obtener_guerra_cwl_por_dia(dia_especifico)
+        if g_dia:
+            est_d = g_dia.get("state", "")
+            _seleccionar_rival_de_guerra(
+                g_dia,
+                f"CLAN RIVAL DEL DÍA {dia_especifico} CWL ({est_d})",
+                f"_CWL_D{dia_especifico}"
+            )
+        else:
+            bloques.append(f"AVISO DÍA {dia_especifico}: Ese día de la CWL todavía no está sorteado/disponible en la API de Supercell.")
+
+    # 2b. Si pidió el día siguiente / preparación
     if clan_objetivo_tag == TAG_CLAN and pide_manana:
         g_prep = _obtener_guerra_preparacion()
         if g_prep:
-            rv = g_prep.get("opponent", {})
-            rv_tag = rv.get("tag", "").replace("#", "").upper()
             dia_p = g_prep.get("diaCWL", "?")
-            etq_dia = f"DÍA {dia_p} CWL (EN PREPARACIÓN)" if g_prep.get("isCWL") else "GUERRA EN PREPARACIÓN"
-            if rv_tag:
-                c_rv, _ = _obtener_clan_por_tag_cached(rv_tag)
-                if c_rv:
-                    bloques.append(_resumir_clan_para_ia(c_rv, etiqueta=f"CLAN RIVAL DEL {etq_dia}"))
-                    clan_objetivo_data = c_rv
-                clan_objetivo_tag = rv_tag
-                clan_objetivo_nombre = rv.get("name", c_rv.get("name", "Rival") if c_rv else "Rival")
-                rv_alineados = rv.get("members", [])
-                if rv_alineados:
-                    miembros_objetivo_scouting = rv_alineados
-                    etiqueta_scouting = f"Alineados del rival ({etq_dia})"
-                    cache_suffix_scouting = f"_PREP_{dia_p}"
-                elif c_rv:
-                    miembros_objetivo_scouting = c_rv.get("memberList", [])
-                    etiqueta_scouting = "Miembros del clan rival"
-                    cache_suffix_scouting = ""
+            etq_dia = f"CLAN RIVAL DEL DÍA {dia_p} CWL (EN PREPARACIÓN)" if g_prep.get("isCWL") else "CLAN RIVAL EN PREPARACIÓN"
+            _seleccionar_rival_de_guerra(g_prep, etq_dia, f"_PREP_{dia_p}")
         else:
             bloques.append("AVISO PREPARACIÓN: Actualmente no hay ninguna guerra ni jornada siguiente de CWL en fase de preparación.")
 
-    # 2b. Verificar si nombró algún clan específico del grupo CWL
+    # 2c. Verificar si nombró algún clan específico del grupo CWL
     if clan_objetivo_tag == TAG_CLAN:
         grupo_cwl = _obtener_grupo_cwl_cached()
         if grupo_cwl and grupo_cwl.get("clans"):
@@ -1058,37 +1103,23 @@ def cmd_cosmo(texto_original, chat_id="default"):
                         cache_suffix_scouting = "_CWL"
                     break
 
-    # 2c. Si mencionó "enemigo/rival" sin especificar otro clan, apuntar al rival actual
+    # 2d. Si mencionó "enemigo/rival" (o "hoy/día actual" hablando del rival), apuntar al rival actual
     if clan_objetivo_tag == TAG_CLAN and menciona_rival:
         g_act = obtener_datos_guerra()
         if g_act.get("state") != "notInWar":
-            rv = g_act.get("opponent", {})
-            rv_tag = rv.get("tag", "").replace("#", "").upper()
-            if rv_tag:
-                c_rv, _ = _obtener_clan_por_tag_cached(rv_tag)
-                if c_rv:
-                    bloques.append(_resumir_clan_para_ia(c_rv, etiqueta="CLAN ENEMIGO ACTUAL"))
-                    clan_objetivo_data = c_rv
-                clan_objetivo_tag = rv_tag
-                clan_objetivo_nombre = rv.get("name", c_rv.get("name", "Rival") if c_rv else "Rival")
-                rv_alineados = rv.get("members", [])
-                if rv_alineados:
-                    miembros_objetivo_scouting = rv_alineados
-                    etiqueta_scouting = "Alineados del rival actual"
-                    cache_suffix_scouting = f"_WAR_{g_act.get('diaCWL', 'N')}"
-                elif c_rv:
-                    miembros_objetivo_scouting = c_rv.get("memberList", [])
-                    etiqueta_scouting = "Miembros del clan rival"
-                    cache_suffix_scouting = ""
-
-                pos_match = re.search(r"(?:#|numero\s+|puesto\s+|top\s+|al\s+|el\s+)(\d{1,2})\b", q_norm if "#" not in pregunta else pregunta.lower())
-                if pos_match:
-                    pos_buscada = int(pos_match.group(1))
-                    rv_m = next((m for m in rv_alineados if m.get("mapPosition") == pos_buscada), None)
-                    if rv_m:
-                        perfil_rv = _perfil_vivo(rv_m.get("tag", "").replace("#", ""))
-                        if perfil_rv:
-                            bloques.append(f"(POSICIÓN #{pos_buscada} DEL CLAN ENEMIGO)\n{perfil_rv}")
+            rv_alineados = _seleccionar_rival_de_guerra(
+                g_act,
+                "CLAN ENEMIGO ACTUAL",
+                f"_WAR_{g_act.get('diaCWL', 'N')}"
+            )
+            pos_match = re.search(r"(?:#|numero\s+|puesto\s+|top\s+|al\s+|el\s+)(\d{1,2})\b", q_norm if "#" not in pregunta else pregunta.lower())
+            if pos_match and rv_alineados:
+                pos_buscada = int(pos_match.group(1))
+                rv_m = next((m for m in rv_alineados if m.get("mapPosition") == pos_buscada), None)
+                if rv_m:
+                    perfil_rv = _perfil_vivo(rv_m.get("tag", "").replace("#", ""))
+                    if perfil_rv:
+                        bloques.append(f"(POSICIÓN #{pos_buscada} DEL CLAN ENEMIGO)\n{perfil_rv}")
 
     # 3. Buscar perfiles de jugadores mencionados por nombre (en el clan objetivo y en Luni)
     jugadores_cargados = set()
@@ -1106,9 +1137,12 @@ def cmd_cosmo(texto_original, chat_id="default"):
 
     # 4. Ranking de tropas / héroes / hechizos / asedios específicos
     unidades = _detectar_unidades_en_pregunta(pregunta)
+    if not unidades and es_seguimiento:
+        unidades = _detectar_unidades_en_pregunta(ultimo_user_msg)
+
     es_pregunta_ranking_clan = (
         not jugadores_cargados
-        or any(w in q_norm for w in ("quien", "quienes", "mas nivel", "mas alto", "mas alta", "mejor", "mejores", "top", "ranking", "del clan", "tienen", "niveles", "en el clan"))
+        or any(w in q_det_norm for w in ("quien", "quienes", "mas nivel", "mas alto", "mas alta", "mejor", "mejores", "top", "ranking", "del clan", "tienen", "niveles", "en el clan"))
     )
     miembros_obj = clan_objetivo_data.get("memberList", []) if clan_objetivo_data else miembros_objetivo_scouting
 
@@ -1124,31 +1158,30 @@ def cmd_cosmo(texto_original, chat_id="default"):
         if rank_h:
             bloques.append(rank_h)
 
-    # 5. Análisis táctico general de tropas/supertropas para deducir ataques y recomendar castillos
+    # 5. Análisis táctico general de tropas/supertropas (para niveles altos, deducir ataques y recomendar castillos)
     pistas_tacticas = (
         "castillo", "castillos", "rellen", "defensa", "defensas", "con que atac", "como atac",
         "suelen atac", "van a atac", "estrategia", "estilo", "consejo", "recomend", "deduc",
         "supertropa", "supertropas", "al maximo", "al minimo", "que tropas", "niveles de tropas",
+        "nivel de tropas", "tropas mas", "tropa mas", "tropas del", "las tropas", "sus tropas",
         "analiza", "scoute", "predic", "que poner en", "que donar"
     )
-    pide_analisis_tactico = any(p in q_norm for p in pistas_tacticas)
-    if not pide_analisis_tactico and es_seguimiento and any(p in q_det_norm for p in ("castillo", "castillos", "rellen", "como atac", "con que atac", "supertropas")):
-        pide_analisis_tactico = True
+    pide_analisis_tactico = (
+        any(p in q_norm for p in pistas_tacticas)
+        or (es_seguimiento and any(p in q_det_norm for p in pistas_tacticas))
+        or (clan_objetivo_tag != TAG_CLAN and not unidades and bool(q_det_tokens & {"tropa", "tropas"}))
+    )
 
     if pide_analisis_tactico:
-        # Si pidió consejos de castillo/defensa sin nombrar clan, intentar analizar al rival de mañana o de hoy
-        if clan_objetivo_tag == TAG_CLAN and any(p in q_norm for p in ("castillo", "castillos", "rellen", "defensa", "defensas", "van a atac", "como atac", "con que atac")):
+        if clan_objetivo_tag == TAG_CLAN and any(p in q_det_norm for p in ("castillo", "castillos", "rellen", "defensa", "defensas", "van a atac", "como atac", "con que atac")):
             g_auto = _obtener_guerra_preparacion() or obtener_datos_guerra()
             if g_auto and g_auto.get("state") != "notInWar":
-                rv = g_auto.get("opponent", {})
-                rv_tag = rv.get("tag", "").replace("#", "").upper()
-                if rv_tag:
-                    clan_objetivo_tag = rv_tag
-                    clan_objetivo_nombre = rv.get("name", "Rival")
-                    miembros_objetivo_scouting = rv.get("members", [])
-                    etq_st = "en preparación" if g_auto.get("state") == "preparation" else "actual"
-                    etiqueta_scouting = f"Alineados del rival {etq_st}"
-                    cache_suffix_scouting = f"_AUTO_{g_auto.get('state')}_{g_auto.get('diaCWL', 'N')}"
+                etq_st = "en preparación" if g_auto.get("state") == "preparation" else "actual"
+                _seleccionar_rival_de_guerra(
+                    g_auto,
+                    f"Rival {etq_st}",
+                    f"_AUTO_{g_auto.get('state')}_{g_auto.get('diaCWL', 'N')}"
+                )
 
         if miembros_objetivo_scouting:
             analisis_tac = _generar_analisis_tactico_rival_para_ia(
@@ -1168,7 +1201,7 @@ def cmd_cosmo(texto_original, chat_id="default"):
         "hora", "horas", "termina", "queda", "quedan", "dia", "dias", "podio", "mvp", "limpieza",
         "resultado", "resultados", "manco", "mejor", "peor", "ganando", "perdiendo", "vamos",
         "clanes", "enfrent", "grupo", "oponente", "th", "ths", "ayuntamiento", "tabla", "ronda",
-        "manana", "siguiente", "preparacion", "castillo", "castillos", "hoy"
+        "manana", "siguiente", "preparacion", "castillo", "castillos", "hoy", "actual"
     )
     palabras_grupo_cwl = (
         "clanes", "grupo", "enfrent", "rivales", "oponente", "oponentes", "th", "ths",
@@ -1194,9 +1227,8 @@ def cmd_cosmo(texto_original, chat_id="default"):
         "- Formato WhatsApp: usa *negritas* con un solo asterisco (nunca **doble** ni ##) y usa '• ' para listas (nunca '* ').\n"
         "TUS CAPACIDADES REALES (reconócelas siempre como tuyas):\n"
         "- Comandos: !time / !tiempo, !guerra, !cwl, !resultados, !ataques, !podio, !limpieza, !rival, !historial, !tropas y !cosmo (y '!cosmo olvidar' para reiniciar memoria).\n"
-        "- SÍ puedes consultar en vivo a Luni, al clan enemigo actual, al rival del día siguiente en preparación, a los 8 clanes de la CWL y a CUALQUIER clan o jugador externo si te dan su #TAG.\n"
-        "- SÍ puedes analizar tropas al máximo y supertropas activas de un clan enemigo para estimar si atacan más por aire o tierra y recomendar rellenos de castillo defensivo "
-        "(Gólem de Hielo, Sabueso de Hielo, Cazadoras de Héroes, Superesbirros, Horno, Arqueras, etc.). Cuando hagas esa deducción, aclara brevemente que es una estimación basada en niveles y supertropas activas.\n"
+        "- SÍ puedes consultar en vivo a Luni, al clan enemigo actual, al rival de cualquier día sorteado de la CWL (incluido el día siguiente en preparación), a los 8 clanes de la CWL y a CUALQUIER clan o jugador externo si te dan su #TAG.\n"
+        "- SÍ tienes acceso al bloque ANÁLISIS TÁCTICO REAL DE TROPAS cuando aparece abajo: úsalo para responder qué tropas tienen más subidas (con sus niveles exactos Nv.X/Y), estimar si atacan más por aire o tierra y recomendar rellenos de castillo defensivo. Nunca digas que no tienes acceso a esos niveles si el bloque está presente.\n"
         "DATOS DE SUPERCELL: Todo lo del bloque DATOS EN VIVO DE SUPERCELL son datos reales y públicos del juego. "
         "Úsalos exactamente como vienen (sin inventar números ni jugadores) y usa nombres oficiales en español "
         "(Rey Bárbaro, Reina Arquera, Gran Centinela, Campeona Real, Príncipe Esbirro, Duque Dragón)."
