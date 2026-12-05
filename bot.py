@@ -139,7 +139,7 @@ INTERVALO_REVISION = 5 * 60  # Revisa cada 5 minutos
 # 🤖 CONEXIÓN DIRECTA A GROQ (!cosmo)
 # ==========================================
 
-def llamar_groq(prompt, system_instruction=None, max_tokens=1024, temperature=0.8):
+def llamar_groq(prompt, system_instruction=None, max_tokens=1024, temperature=0.8, history=None):
     if not GROQ_API_KEY:
         return None, "Falta la variable GROQ_API_KEY en Render."
 
@@ -152,6 +152,9 @@ def llamar_groq(prompt, system_instruction=None, max_tokens=1024, temperature=0.
     mensajes = []
     if system_instruction:
         mensajes.append({"role": "system", "content": system_instruction})
+    if history:
+        for h in history:
+            mensajes.append({"role": h["role"], "content": h["content"]})
     mensajes.append({"role": "user", "content": prompt})
 
     modelos = []
@@ -228,10 +231,133 @@ def generar_comentario_ataque(atacante, defensor, estrellas, dest, duracion):
         return texto.strip('"').strip("'").replace("**", "*").replace("\n", " ")
     return None
 
-CLAN_CACHE_DATA = None
-CLAN_CACHE_TS = 0
+# Cachés y memoria conversacional para !cosmo
+CLAN_CACHE = {}           # tag -> (ts, data)
+CLAN_PROFILES_CACHE = {}  # cache_key -> (ts, [perfiles compactos])
 CWL_GROUP_CACHE = None
 CWL_GROUP_TS = 0
+
+HISTORIAL_COSMO = {}      # chat_id -> [{"role": ..., "content": ..., "ts": ...}]
+HISTORIAL_COSMO_TTL = 20 * 60
+HISTORIAL_COSMO_MAX = 6   # Últimos 6 mensajes (3 turnos de ida y vuelta)
+
+# Mapa en lenguaje natural -> (Nombre ES, tipo API, [nombres API], [aliases])
+UNIDADES_NL = [
+    # Tropas de Elixir
+    ("Bárbaro", "troop", ["Barbarian"], ["barbaro", "barbaros", "super barbaro", "barbarian"]),
+    ("Arquera", "troop", ["Archer"], ["arquera", "arqueras", "super arquera", "archer"]),
+    ("Gigante", "troop", ["Giant"], ["gigante", "gigantes", "super gigante", "giant"]),
+    ("Duende", "troop", ["Goblin"], ["duende furtivo", "duendes furtivos", "duende", "duendes", "sneaky goblin", "goblin"]),
+    ("Rompemuros", "troop", ["Wall Breaker"], ["super rompemuros", "rompemuros", "rompemuro", "wall breaker"]),
+    ("Globo", "troop", ["Balloon"], ["globo cohete", "globos cohete", "globo", "globos", "balloon", "balloons", "loons"]),
+    ("Mago", "troop", ["Wizard"], ["super mago", "super magos", "mago", "magos", "wizard", "wizards"]),
+    ("Curandera", "troop", ["Healer"], ["curandera", "curanderas", "sanadora", "sanadoras", "healer", "healers"]),
+    ("Dragón Eléctrico", "troop", ["Electro Dragon"], ["dragon electrico", "dragones electricos", "electro dragon", "electrodragon", "edrag", "edrags"]),
+    ("Bebé Dragón", "troop", ["Baby Dragon"], ["bebe dragon", "bebes dragon", "dragon infernal", "dragones infernales", "baby dragon"]),
+    ("Montadragones", "troop", ["Dragon Rider"], ["montadragones", "montadragon", "dragon rider"]),
+    ("Dragón", "troop", ["Dragon"], ["super dragon", "super dragones", "dragon", "dragones"]),
+    ("P.E.K.K.A", "troop", ["P.E.K.K.A"], ["pekka", "pekkas", "p e k k a"]),
+    ("Minero", "troop", ["Miner"], ["super minero", "super mineros", "minero", "mineros", "miner", "miners"]),
+    ("Yeti", "troop", ["Yeti"], ["super yeti", "yeti", "yetis"]),
+    ("Titán Eléctrico", "troop", ["Electro Titan"], ["titan electrico", "titanes electricos", "electro titan", "titan"]),
+    ("Montarraíces", "troop", ["Root Rider"], ["montarraices", "montaraices", "root rider", "root riders"]),
+    ("Lanzador", "troop", ["Thrower"], ["lanzador", "lanzadores", "lancero", "lanceros", "thrower", "throwers"]),
+    ("Gólem de Meteorito", "troop", ["Meteor Golem"], ["golem de meteorito", "golem meteorito", "meteor golem"]),
+    # Tropas de Elixir Negro
+    ("Esbirro", "troop", ["Minion"], ["super esbirro", "esbirro", "esbirros", "minion", "minions"]),
+    ("Montapuercos", "troop", ["Hog Rider"], ["super montapuercos", "montapuercos", "montapuerco", "hog rider", "hogs"]),
+    ("Valquiria", "troop", ["Valkyrie"], ["super valquiria", "valquiria", "valquirias", "valkyrie"]),
+    ("Gólem de Hielo", "troop", ["Ice Golem"], ["golem de hielo", "golems de hielo", "ice golem"]),
+    ("Gólem", "troop", ["Golem"], ["golem", "golems"]),
+    ("Bruja de Ruinas", "troop", ["Ruin Witch"], ["bruja de ruinas", "ruin witch"]),
+    ("Bruja", "troop", ["Witch"], ["super bruja", "super brujas", "bruja", "brujas", "witch"]),
+    ("Sabueso de Lava", "troop", ["Lava Hound"], ["sabueso de lava", "sabueso de hielo", "sabueso", "sabuesos", "lava hound", "ice hound"]),
+    ("Lanzarrocas", "troop", ["Bowler"], ["super lanzarrocas", "lanzarrocas", "lanzarroca", "bowler", "bowlers"]),
+    ("Cazadora de Héroes", "troop", ["Headhunter"], ["cazadora de heroes", "cazadora", "cazadoras", "headhunter"]),
+    ("Aprendiz de Centinela", "troop", ["Apprentice Warden"], ["aprendiz de centinela", "aprendiz", "apprentice warden"]),
+    ("Druida", "troop", ["Druid"], ["druida", "druidas", "druid"]),
+    ("Horno", "troop", ["Furnace"], ["horno", "hornos", "furnace"]),
+    # Squads
+    ("Barch Squad", "troop", ["Barch Squad"], ["barch squad"]),
+    ("Giant Wizard Squad", "troop", ["Giant Wizard Squad"], ["giant wizard squad"]),
+    ("Wall Breaker Squad", "troop", ["Wall Breaker Squad"], ["wall breaker squad"]),
+    ("Minion Squad", "troop", ["Minion Squad"], ["minion squad"]),
+    ("Balloon Squad", "troop", ["Balloon Squad"], ["balloon squad"]),
+    ("Golem Witch Squad", "troop", ["Golem Witch Squad"], ["golem witch squad"]),
+    ("Hog Rider Squad", "troop", ["Hog Rider Squad"], ["hog rider squad"]),
+    ("Miner Squad", "troop", ["Miner Squad"], ["miner squad"]),
+    ("Healer Squad", "troop", ["Healer Squad"], ["healer squad"]),
+    ("P.E.K.K.A Titan Squad", "troop", ["P.E.K.K.A Titan Squad"], ["pekka titan squad"]),
+    ("Dragons Squad", "troop", ["Dragons Squad", "Dragon Squad"], ["dragons squad", "dragon squad"]),
+    ("Baby Dragon Squad", "troop", ["Baby Dragon Squad"], ["baby dragon squad"]),
+    # Máquinas de Asedio
+    ("Destrozamuros", "troop", ["Wall Wrecker"], ["destrozamuros", "wall wrecker"]),
+    ("Dirigible Bélico", "troop", ["Battle Blimp"], ["dirigible belico", "dirigible", "battle blimp", "blimp"]),
+    ("Lanzapiedras", "troop", ["Stone Slammer"], ["lanzapiedras", "stone slammer"]),
+    ("Cuartel de Asedio", "troop", ["Siege Barracks"], ["cuartel de asedio", "siege barracks"]),
+    ("Lanzatroncos", "troop", ["Log Launcher"], ["lanzatroncos", "troncolanzador", "log launcher"]),
+    ("Lanzallamas", "troop", ["Flame Flinger"], ["lanzallamas", "flame flinger"]),
+    ("Perforadora de Batalla", "troop", ["Battle Drill"], ["perforadora de batalla", "perforadora", "battle drill"]),
+    ("Lanzatropas", "troop", ["Troop Launcher"], ["lanzatropas", "troop launcher"]),
+    # Héroes
+    ("Rey Bárbaro", "hero", ["Barbarian King"], ["rey barbaro", "barbarian king", "rey"]),
+    ("Reina Arquera", "hero", ["Archer Queen"], ["reina arquera", "archer queen", "reina"]),
+    ("Gran Centinela", "hero", ["Grand Warden"], ["gran centinela", "gran guardian", "grand warden", "centinela", "warden"]),
+    ("Campeona Real", "hero", ["Royal Champion"], ["campeona real", "luchadora real", "campeona", "luchadora", "royal champion"]),
+    ("Príncipe Esbirro", "hero", ["Minion Prince"], ["principe esbirro", "principe de los minions", "minion prince", "principe"]),
+    ("Duque Dragón", "hero", ["Dragon Duke"], ["duque dragon", "duque de dragones", "dragon duke"]),
+    # Hechizos
+    ("Hechizo de Rayo", "spell", ["Lightning Spell"], ["hechizo de rayo", "rayos", "rayo", "lightning"]),
+    ("Hechizo de Curación", "spell", ["Healing Spell"], ["hechizo de curacion", "curacion", "heal"]),
+    ("Hechizo de Furia", "spell", ["Rage Spell"], ["hechizo de furia", "furias", "furia", "rage"]),
+    ("Hechizo de Salto", "spell", ["Jump Spell"], ["hechizo de salto", "salto", "jump"]),
+    ("Hechizo de Hielo", "spell", ["Freeze Spell"], ["hechizo de hielo", "hielos", "hielo", "freeze"]),
+    ("Hechizo de Clonación", "spell", ["Clone Spell"], ["hechizo de clonacion", "clonacion", "clon", "clone"]),
+    ("Hechizo de Invisibilidad", "spell", ["Invisibility Spell"], ["hechizo de invisibilidad", "invisibilidad", "invis", "invisibility"]),
+    ("Hechizo de Retorno", "spell", ["Recall Spell"], ["hechizo de retorno", "retorno", "recall"]),
+    ("Hechizo de Resurrección", "spell", ["Revive Spell"], ["hechizo de resurreccion", "resurreccion", "revivir", "revive"]),
+    ("Hechizo de Veneno", "spell", ["Poison Spell"], ["hechizo de veneno", "veneno", "poison"]),
+    ("Hechizo de Terremoto", "spell", ["Earthquake Spell"], ["hechizo de terremoto", "terremotos", "terremoto", "earthquake"]),
+    ("Hechizo de Aceleración", "spell", ["Haste Spell"], ["hechizo de aceleracion", "aceleracion", "haste"]),
+    ("Hechizo de Esqueletos", "spell", ["Skeleton Spell"], ["hechizo de esqueletos", "esqueletos", "skeleton"]),
+    ("Hechizo de Murciélagos", "spell", ["Bat Spell"], ["hechizo de murcielagos", "murcielagos", "bats"]),
+    ("Hechizo de Crecimiento", "spell", ["Overgrowth Spell"], ["hechizo de crecimiento", "crecimiento", "overgrowth"]),
+]
+
+TROPAS_META_AIRE = [
+    ("Electro Dragon", "Dragón Eléctrico"),
+    ("Dragon", "Dragón"),
+    ("Dragon Rider", "Montadragones"),
+    ("Balloon", "Globo"),
+    ("Lava Hound", "Sabueso de Lava"),
+    ("Baby Dragon", "Bebé Dragón"),
+]
+
+TROPAS_META_TIERRA = [
+    ("Root Rider", "Montarraíces"),
+    ("Thrower", "Lanzador"),
+    ("Yeti", "Yeti"),
+    ("Electro Titan", "Titán Eléctrico"),
+    ("Bowler", "Lanzarrocas"),
+    ("Witch", "Bruja"),
+    ("Ruin Witch", "Bruja de Ruinas"),
+    ("Hog Rider", "Montapuercos"),
+    ("Miner", "Minero"),
+    ("Valkyrie", "Valquiria"),
+    ("P.E.K.K.A", "P.E.K.K.A"),
+    ("Golem", "Gólem"),
+    ("Meteor Golem", "Gólem de Meteorito"),
+    ("Druid", "Druida"),
+]
+
+HECHIZOS_META_CLAVE = [
+    ("Clone Spell", "Clonación"),
+    ("Invisibility Spell", "Invisibilidad"),
+    ("Overgrowth Spell", "Crecimiento"),
+    ("Bat Spell", "Murciélagos"),
+    ("Recall Spell", "Retorno"),
+    ("Lightning Spell", "Rayo"),
+]
 
 def _norm(texto):
     sin_acentos = "".join(
@@ -240,17 +366,60 @@ def _norm(texto):
     )
     return re.sub(r"[^a-z0-9]+", " ", sin_acentos.lower()).strip()
 
-def _obtener_clan_cached():
-    global CLAN_CACHE_DATA, CLAN_CACHE_TS
-    if CLAN_CACHE_DATA and (time.time() - CLAN_CACHE_TS) < 600:
-        return CLAN_CACHE_DATA, None
-    res = consultar_api_coc(f"clans/%23{TAG_CLAN}")
+def _obtener_historial_cosmo(chat_id):
+    ahora = time.time()
+    clave = chat_id or "default"
+    entradas = [
+        m for m in HISTORIAL_COSMO.get(clave, [])
+        if (ahora - m["ts"]) < HISTORIAL_COSMO_TTL
+    ]
+    HISTORIAL_COSMO[clave] = entradas[-HISTORIAL_COSMO_MAX:]
+
+    ultimo_user = ""
+    for m in reversed(HISTORIAL_COSMO[clave]):
+        if m["role"] == "user":
+            ultimo_user = m["content"]
+            break
+
+    return [{"role": m["role"], "content": m["content"]} for m in HISTORIAL_COSMO[clave]], ultimo_user
+
+def _guardar_turno_cosmo(chat_id, pregunta, respuesta):
+    ahora = time.time()
+    clave = chat_id or "default"
+    entradas = HISTORIAL_COSMO.get(clave, [])
+    entradas.append({"role": "user", "content": pregunta, "ts": ahora})
+    entradas.append({"role": "assistant", "content": respuesta, "ts": ahora})
+    HISTORIAL_COSMO[clave] = entradas[-HISTORIAL_COSMO_MAX:]
+
+    if len(HISTORIAL_COSMO) > 30:
+        mas_viejo = min(
+            HISTORIAL_COSMO,
+            key=lambda k: HISTORIAL_COSMO[k][-1]["ts"] if HISTORIAL_COSMO[k] else 0
+        )
+        if mas_viejo != clave:
+            HISTORIAL_COSMO.pop(mas_viejo, None)
+
+def _obtener_clan_por_tag_cached(tag_sin_hash):
+    tag = tag_sin_hash.replace("#", "").upper().strip()
+    ahora = time.time()
+    cached = CLAN_CACHE.get(tag)
+    if cached and (ahora - cached[0]) < 600:
+        return cached[1], None
+
+    res = consultar_api_coc(f"clans/%23{tag}")
     if res and res.status_code == 200:
-        CLAN_CACHE_DATA = res.json()
-        CLAN_CACHE_TS = time.time()
-        return CLAN_CACHE_DATA, None
+        data = res.json()
+        if len(CLAN_CACHE) >= 6 and tag not in CLAN_CACHE:
+            mas_viejo = min(CLAN_CACHE, key=lambda k: CLAN_CACHE[k][0])
+            CLAN_CACHE.pop(mas_viejo, None)
+        CLAN_CACHE[tag] = (ahora, data)
+        return data, None
+
     codigo = res.status_code if res else "sin respuesta"
-    return CLAN_CACHE_DATA, f"HTTP {codigo}"
+    return (cached[1] if cached else None), f"HTTP {codigo}"
+
+def _obtener_clan_cached():
+    return _obtener_clan_por_tag_cached(TAG_CLAN)
 
 def _obtener_grupo_cwl_cached():
     global CWL_GROUP_CACHE, CWL_GROUP_TS
@@ -263,12 +432,277 @@ def _obtener_grupo_cwl_cached():
         return CWL_GROUP_CACHE
     return CWL_GROUP_CACHE
 
+def _obtener_guerra_preparacion():
+    guerra_normal = obtener_guerra_normal()
+    if guerra_normal and guerra_normal.get("state") == "preparation":
+        return guerra_normal
+    guerras_cwl, _, _, _ = obtener_todas_guerras_cwl()
+    en_prep = [g for g in guerras_cwl if g.get("state") == "preparation"]
+    if en_prep:
+        return en_prep[0]
+    return None
+
+def _extraer_tags_coc(texto):
+    tags = []
+    # Etiquetas explícitas con # de al menos 4 caracteres (evita posiciones de guerra como #1, #15)
+    for m in re.finditer(r"#([A-Za-z0-9]{4,12})", texto or ""):
+        t = m.group(1).upper()
+        if t not in tags:
+            tags.append(t)
+    # Etiquetas sin # precedidas de "id", "tag", "clan" o "codigo" que incluyan al menos un dígito
+    for m in re.finditer(r"(?:\b(?:id|tag|clan|codigo)\s+)([A-Za-z0-9]{5,12})\b", texto or "", flags=re.IGNORECASE):
+        t = m.group(1).upper()
+        if any(c.isdigit() for c in t) and t not in tags:
+            tags.append(t)
+    return tags[:2]
+
+def _detectar_unidades_en_pregunta(pregunta):
+    q_work = f" {_norm(pregunta)} "
+    pares = []
+    for nombre_es, tipo, api_names, aliases in UNIDADES_NL:
+        for al in aliases:
+            pares.append((len(al), al, nombre_es, tipo, api_names))
+    pares.sort(key=lambda x: x[0], reverse=True)
+
+    encontradas = []
+    vistos = set()
+    for _, al, nombre_es, tipo, api_names in pares:
+        patron = f" {al} "
+        if patron in q_work and nombre_es not in vistos:
+            encontradas.append((nombre_es, tipo, api_names))
+            vistos.add(nombre_es)
+            q_work = q_work.replace(patron, " ")
+            if len(encontradas) >= 2:
+                break
+    return encontradas
+
+def _perfil_compacto_jugador(miembro):
+    tag = miembro.get("tag", "").replace("#", "")
+    if not tag:
+        return None
+    res = consultar_api_coc(f"players/%23{tag}")
+    if not res or res.status_code != 200:
+        return None
+    d = res.json()
+    return {
+        "name": d.get("name", miembro.get("name", "?")),
+        "tag": d.get("tag", f"#{tag}"),
+        "th": d.get("townHallLevel", miembro.get("townHallLevel", miembro.get("townhallLevel", "?"))),
+        "troops": {
+            t.get("name"): (t.get("level", 0), t.get("maxLevel", 0))
+            for t in d.get("troops", [])
+            if t.get("village") == "home" and not t.get("superTroopIsActive")
+        },
+        "super_troops": [
+            t.get("name")
+            for t in d.get("troops", [])
+            if t.get("village") == "home" and t.get("superTroopIsActive")
+        ],
+        "heroes": {
+            h.get("name"): (h.get("level", 0), h.get("maxLevel", 0))
+            for h in d.get("heroes", [])
+            if h.get("village") == "home"
+        },
+        "spells": {
+            s.get("name"): (s.get("level", 0), s.get("maxLevel", 0))
+            for s in d.get("spells", [])
+            if s.get("village") == "home"
+        }
+    }
+
+def _obtener_perfiles_clan_cached(cache_key, miembros):
+    clave = cache_key.replace("#", "").upper().strip()
+    ahora = time.time()
+    cached = CLAN_PROFILES_CACHE.get(clave)
+    if cached and (ahora - cached[0]) < 600:
+        return cached[1]
+
+    if not miembros:
+        return []
+
+    perfiles = []
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futuros = [executor.submit(_perfil_compacto_jugador, m) for m in miembros]
+        for f in futuros:
+            dato = f.result()
+            if dato:
+                perfiles.append(dato)
+
+    if perfiles:
+        if len(CLAN_PROFILES_CACHE) >= 5 and clave not in CLAN_PROFILES_CACHE:
+            mas_viejo = min(CLAN_PROFILES_CACHE, key=lambda k: CLAN_PROFILES_CACHE[k][0])
+            CLAN_PROFILES_CACHE.pop(mas_viejo, None)
+        CLAN_PROFILES_CACHE[clave] = (ahora, perfiles)
+    return perfiles
+
+def _generar_ranking_unidad_para_ia(nombre_clan, tag_sin_hash, miembros, nombre_es, tipo, api_names, cache_suffix=""):
+    cache_key = f"{tag_sin_hash}{cache_suffix}"
+    perfiles = _obtener_perfiles_clan_cached(cache_key, miembros)
+    if not perfiles:
+        return f"RANKING {nombre_es} EN {nombre_clan}: No se pudieron consultar los perfiles del clan."
+
+    clave = "troops" if tipo == "troop" else ("heroes" if tipo == "hero" else "spells")
+    lista = []
+    max_global = 0
+    for p in perfiles:
+        mapa = p.get(clave, {})
+        nv = 0
+        for api_n in api_names:
+            if api_n in mapa:
+                nv = max(nv, mapa[api_n][0])
+                max_global = max(max_global, mapa[api_n][1])
+        if nv > 0:
+            lista.append((nv, p["name"], p["th"]))
+
+    if not lista:
+        return f"RANKING {nombre_es} EN {nombre_clan} (#{tag_sin_hash}): Ningún miembro tiene desbloqueada esta unidad."
+
+    lista.sort(key=lambda x: (-x[0], x[1].lower()))
+    mayor_nv = lista[0][0]
+    por_nivel = {}
+    for nv, nom, _ in lista:
+        por_nivel.setdefault(nv, []).append(nom)
+
+    lineas = [f"RANKING REAL DE {nombre_es.upper()} EN {nombre_clan} (#{tag_sin_hash}) (máximo del juego: Nv.{max_global or '?'} | mayor en el clan: Nv.{mayor_nv}):"]
+    niveles_mostrar = sorted(por_nivel.keys(), reverse=True)[:4]
+    for nv in niveles_mostrar:
+        jugs = por_nivel[nv]
+        lineas.append(f"  • Nivel {nv} ({len(jugs)}): {', '.join(jugs)}")
+    restantes = len(perfiles) - sum(len(por_nivel[nv]) for nv in niveles_mostrar)
+    if restantes > 0:
+        lineas.append(f"  • ({restantes} miembros con nivel menor o sin desbloquear)")
+    return "\n".join(lineas)
+
+def _generar_ranking_heroes_general_para_ia(nombre_clan, tag_sin_hash, miembros, cache_suffix=""):
+    perfiles = _obtener_perfiles_clan_cached(f"{tag_sin_hash}{cache_suffix}", miembros)
+    if not perfiles:
+        return None
+    lista = []
+    for p in perfiles:
+        heroes = p.get("heroes", {})
+        if not heroes:
+            continue
+        suma = sum(v[0] for v in heroes.values())
+        det = ", ".join(f"{k} {v[0]}" for k, v in heroes.items())
+        lista.append((suma, p["name"], p["th"], det))
+    lista.sort(key=lambda x: (-x[0], x[1].lower()))
+    lineas = [f"TOP HÉROES EN {nombre_clan} (#{tag_sin_hash}) (por suma total de niveles):"]
+    for suma, nom, th, det in lista[:8]:
+        lineas.append(f"  • {nom} (TH{th}) — Total {suma} niveles: {det}")
+    return "\n".join(lineas)
+
+def _generar_analisis_tactico_rival_para_ia(nombre_clan, tag_sin_hash, miembros, etiqueta_roster="Miembros del clan", cache_suffix=""):
+    if not miembros:
+        return None
+
+    # Si no es un roster de guerra y tiene más de 30 miembros, escanea los 30 TH más altos para responder rápido
+    lista_escanear = miembros
+    if len(miembros) > 30:
+        lista_escanear = sorted(
+            miembros,
+            key=lambda m: (m.get("townHallLevel") or m.get("townhallLevel") or 0),
+            reverse=True
+        )[:30]
+        etiqueta_roster = f"Top 30 TH más altos de {len(miembros)} miembros"
+
+    perfiles = _obtener_perfiles_clan_cached(f"{tag_sin_hash}{cache_suffix}", lista_escanear)
+    if not perfiles:
+        return f"ANÁLISIS TÁCTICO DE {nombre_clan}: No se pudieron consultar los perfiles."
+
+    total = len(perfiles)
+    conteo_th = {}
+    supertropas = {}
+    maxeados_generales = 0
+    todas_meta = [k for k, _ in TROPAS_META_AIRE + TROPAS_META_TIERRA]
+
+    for p in perfiles:
+        th = p.get("th", 0)
+        conteo_th[th] = conteo_th.get(th, 0) + 1
+        for st in p.get("super_troops", []):
+            supertropas[st] = supertropas.get(st, 0) + 1
+        tropas_p = p.get("troops", {})
+        c_max = sum(
+            1 for api_n in todas_meta
+            if api_n in tropas_p and tropas_p[api_n][1] > 0 and tropas_p[api_n][0] >= tropas_p[api_n][1]
+        )
+        if c_max >= int(len(todas_meta) * 0.65):
+            maxeados_generales += 1
+
+    def _contar_grupo(grupo, campo="troops"):
+        res = []
+        for api_n, nom_es in grupo:
+            al_max = 0
+            casi_max = 0
+            for p in perfiles:
+                dato = p.get(campo, {}).get(api_n)
+                if not dato or dato[1] <= 0:
+                    continue
+                nv, mx = dato
+                if nv >= mx:
+                    al_max += 1
+                elif (mx - nv) == 1:
+                    casi_max += 1
+            if al_max > 0 or casi_max > 0:
+                res.append((al_max, casi_max, nom_es))
+        res.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        return res
+
+    aire = _contar_grupo(TROPAS_META_AIRE, "troops")
+    tierra = _contar_grupo(TROPAS_META_TIERRA, "troops")
+    hechizos = _contar_grupo(HECHIZOS_META_CLAVE, "spells")
+
+    th_str = ", ".join(f"TH{th}x{conteo_th[th]}" for th in sorted(conteo_th.keys(), reverse=True))
+    st_orden = sorted(supertropas.items(), key=lambda x: x[1], reverse=True)
+    st_str = ", ".join(f"{k} x{v}" for k, v in st_orden[:8]) if st_orden else "Ninguna activa en este momento"
+
+    lineas = [
+        f"ANÁLISIS TÁCTICO DE TROPAS DE {nombre_clan} (#{tag_sin_hash}) [{etiqueta_roster} — {total} cuentas escaneadas]:",
+        f"- Distribución TH escaneada: {th_str}",
+        f"- Cuentas casi 100% maxeadas en tropas meta: {maxeados_generales}/{total}",
+        f"- Supertropas activas ahora mismo: {st_str}"
+    ]
+
+    if aire:
+        aire_str = ", ".join(f"{n} ({m} al máx, {c} a -1)" for m, c, n in aire[:6])
+        lineas.append(f"- Tropas AÉREAS más subidas: {aire_str}")
+    if tierra:
+        tierra_str = ", ".join(f"{n} ({m} al máx, {c} a -1)" for m, c, n in tierra[:8])
+        lineas.append(f"- Tropas TERRESTRES más subidas: {tierra_str}")
+    if hechizos:
+        h_str = ", ".join(f"{n} ({m} al máx, {c} a -1)" for m, c, n in hechizos[:6])
+        lineas.append(f"- Hechizos tácticos destacados: {h_str}")
+
+    return "\n".join(lineas)
+
+def _resumir_clan_para_ia(clan_data, etiqueta="CLAN"):
+    miembros = clan_data.get("memberList", [])
+    conteo_th = {}
+    for m in miembros:
+        th = m.get("townHallLevel", 0)
+        conteo_th[th] = conteo_th.get(th, 0) + 1
+    th_str = ", ".join(f"TH{th}x{conteo_th[th]}" for th in sorted(conteo_th.keys(), reverse=True))
+    historial = (
+        f"V:{clan_data.get('warWins', 0)} D:{clan_data.get('warLosses', 0)} E:{clan_data.get('warTies', 0)}"
+        if clan_data.get("isWarLogPublic")
+        else f"V:{clan_data.get('warWins', 0)} (derrotas ocultas)"
+    )
+    lista = ", ".join(f"{m.get('name')} (TH{m.get('townHallLevel', '?')}, don:{m.get('donations', 0)})" for m in miembros)
+    return (
+        f"{etiqueta} {clan_data.get('name', '?')} ({clan_data.get('tag', '')}): "
+        f"Nv.{clan_data.get('clanLevel', '?')} | Liga: {clan_data.get('warLeague', {}).get('name', '?')} | "
+        f"Racha: {clan_data.get('warWinStreak', 0)} | Guerras: {historial}\n"
+        f"- Distribución TH ({len(miembros)} miembros): {th_str}\n"
+        f"- Miembros: {lista}"
+    )
+
 def _buscar_miembros_en_texto(pregunta, miembros):
     q_esp = f" {_norm(pregunta)} "
     q_comp = q_esp.replace(" ", "")
     ignorar = {
         "clan", "luni", "cosmo", "nivel", "tiene", "como", "quien", "heroes", "heroe",
-        "tropas", "tropa", "lista", "nuestro", "guerra", "liga", "tiempo", "clanes", "estrellas"
+        "tropas", "tropa", "lista", "nuestro", "guerra", "liga", "tiempo", "clanes", "estrellas",
+        "enemigo", "rival", "oponente", "dragon", "king", "queen", "dark", "lord", "master",
+        "castillo", "castillos", "manana", "siguiente", "preparacion", "ataque", "atacan"
     }
     encontrados = []
 
@@ -303,12 +737,16 @@ def _perfil_vivo(tag_sin_hash):
         eq = ", ".join(f"{e.get('name')} Nv.{e.get('level')}" for e in h.get("equipment", []))
         heroes.append(f"{h.get('name')} Nv.{h.get('level')}" + (f" [{eq}]" if eq else ""))
 
-    tropas = [f"{t.get('name')} Nv.{t.get('level')}" for t in d.get("troops", []) if t.get("village") == "home" and not t.get("superTroopIsActive")]
+    tropas_home = [t for t in d.get("troops", []) if t.get("village") == "home"]
+    supertropas = [t.get("name") for t in tropas_home if t.get("superTroopIsActive")]
+    tropas = [f"{t.get('name')} Nv.{t.get('level')}" for t in tropas_home if not t.get("superTroopIsActive")]
     hechizos = [f"{s.get('name')} Nv.{s.get('level')}" for s in d.get("spells", []) if s.get("village") == "home"]
 
+    clan_j = d.get("clan", {}).get("name", "Sin clan")
+    st_linea = f"\n- Supertropas activas: {', '.join(supertropas)}" if supertropas else ""
     return (
-        f"PERFIL DE {d.get('name')} (TH{d.get('townHallLevel')}, {d.get('trophies', 0)} copas, {d.get('warStars', 0)}⭐ guerra):\n"
-        f"- Héroes: {' | '.join(heroes) if heroes else 'Ninguno'}\n"
+        f"PERFIL DE {d.get('name')} ({d.get('tag', '')}, Clan: {clan_j}, TH{d.get('townHallLevel')}, {d.get('trophies', 0)} copas, {d.get('warStars', 0)}⭐ guerra):\n"
+        f"- Héroes: {' | '.join(heroes) if heroes else 'Ninguno'}{st_linea}\n"
         f"- Tropas/Asedios/Mascotas: {', '.join(tropas)}\n"
         f"- Hechizos: {', '.join(hechizos)}"
     )
@@ -331,8 +769,8 @@ def _construir_contexto_batalla_y_cwl(incluir_clanes_cwl=False):
 
         lineas = [
             f"GUERRA NORMAL ({estado}) — {tiempo_txt}:",
-            f"- Marcador: {mc.get('name', 'Luni')} {mc.get('stars', 0)}⭐ ({mc.get('destructionPercentage', 0):.2f}%) vs {rv.get('name', 'Rival')} {rv.get('stars', 0)}⭐ ({rv.get('destructionPercentage', 0):.2f}%)",
-            f"- Balance TH:\n{generar_analisis_th(mc, rv)}"
+            f"- Marcador: {mc.get('name', 'Luni')} {mc.get('stars', 0)}⭐ ({mc.get('destructionPercentage', 0):.2f}%) vs {rv.get('name', 'Rival')} ({rv.get('tag', '')}) {rv.get('stars', 0)}⭐ ({rv.get('destructionPercentage', 0):.2f}%)",
+            f"- Balance TH alineados:\n{generar_analisis_th(mc, rv)}"
         ]
 
         if estado in ("inWar", "warEnded"):
@@ -377,7 +815,7 @@ def _construir_contexto_batalla_y_cwl(incluir_clanes_cwl=False):
     lineas_cwl = [
         f"LIGA CWL (Temporada {season} — Día actual: {dia_actual} de {total_rondas} — Estado del día: {estado_act}):",
         f"- Tiempo del Día {dia_actual}: {tiempo_dia} (quedan {dias_restantes_despues} días completos adicionales después de esta ronda para cerrar toda la CWL)",
-        f"- Marcador Día {dia_actual}: {mc.get('name', 'Luni')} {mc.get('stars', 0)}⭐ ({mc.get('destructionPercentage', 0):.2f}%) vs {rv.get('name', 'Rival')} {rv.get('stars', 0)}⭐ ({rv.get('destructionPercentage', 0):.2f}%)"
+        f"- Marcador Día {dia_actual}: {mc.get('name', 'Luni')} {mc.get('stars', 0)}⭐ ({mc.get('destructionPercentage', 0):.2f}%) vs {rv.get('name', 'Rival')} ({rv.get('tag', '')}) {rv.get('stars', 0)}⭐ ({rv.get('destructionPercentage', 0):.2f}%)"
     ]
     if record:
         lineas_cwl.append(f"- {record}")
@@ -386,10 +824,20 @@ def _construir_contexto_batalla_y_cwl(incluir_clanes_cwl=False):
     for g in guerras_cwl:
         g_mc, g_rv = g.get("clan", {}), g.get("opponent", {})
         dias_resumen.append(
-            f"  • Día {g.get('diaCWL')}: vs {g_rv.get('name', 'Rival')} [{g.get('state')}] -> {g_mc.get('stars', 0)}⭐ ({g_mc.get('destructionPercentage', 0):.1f}%) vs {g_rv.get('stars', 0)}⭐ ({g_rv.get('destructionPercentage', 0):.1f}%)"
+            f"  • Día {g.get('diaCWL')}: vs {g_rv.get('name', 'Rival')} ({g_rv.get('tag', '')}) [{g.get('state')}] -> {g_mc.get('stars', 0)}⭐ ({g_mc.get('destructionPercentage', 0):.1f}%) vs {g_rv.get('stars', 0)}⭐ ({g_rv.get('destructionPercentage', 0):.1f}%)"
         )
     lineas_cwl.append("- Jornadas de Luni:\n" + "\n".join(dias_resumen))
-    lineas_cwl.append(f"- Balance TH Día {dia_actual}:\n{generar_analisis_th(mc, rv)}")
+    lineas_cwl.append(f"- Balance TH alineados hoy (Día {dia_actual}):\n{generar_analisis_th(mc, rv)}")
+
+    # Si también hay un día siguiente ya en preparación, incluir sus datos y balance de TH
+    if en_prep and en_prep[0] is not activa:
+        p_war = en_prep[0]
+        p_mc, p_rv = p_war.get("clan", {}), p_war.get("opponent", {})
+        lineas_cwl.append(
+            f"- PRÓXIMA JORNADA EN PREPARACIÓN (Día {p_war.get('diaCWL', '?')} — Comienza en {calcular_tiempo(p_war.get('startTime'))}):\n"
+            f"  Rival de mañana: {p_rv.get('name', 'Rival')} ({p_rv.get('tag', '')})\n"
+            f"  Balance TH alineados Día {p_war.get('diaCWL', '?')}:\n{generar_analisis_th(p_mc, p_rv)}"
+        )
 
     if estado_act == "inWar":
         pendientes = [
@@ -408,7 +856,6 @@ def _construir_contexto_batalla_y_cwl(incluir_clanes_cwl=False):
                 por_limpiar.append(f"#{r.get('mapPosition')}(TH{r.get('townhallLevel','?')}):{best.get('stars')}⭐({formatear_porcentaje(best.get('destructionPercentage', 0))})")
         lineas_cwl.append("- Aldeas enemigas sin 3⭐ hoy: " + (", ".join(por_limpiar) if por_limpiar else "Ninguna, pleno total"))
 
-    # Desglose de estrellas por jugador a lo largo de toda la CWL
     jugadores_cwl = {}
     for g in guerras_cwl:
         if g.get("state") not in ("inWar", "warEnded"):
@@ -453,7 +900,6 @@ def _construir_contexto_batalla_y_cwl(incluir_clanes_cwl=False):
 
     bloques.append("\n".join(lineas_cwl))
 
-    # Lista de los 8 clanes del grupo CWL con su distribución de THs
     if incluir_clanes_cwl:
         grupo = _obtener_grupo_cwl_cached()
         if grupo and grupo.get("clans"):
@@ -475,50 +921,263 @@ def _construir_contexto_batalla_y_cwl(incluir_clanes_cwl=False):
                     th = m.get("townHallLevel") or m.get("townhallLevel") or 0
                     conteo_th[th] = conteo_th.get(th, 0) + 1
                 th_str = ", ".join(f"TH{th}x{conteo_th[th]}" for th in sorted(conteo_th.keys(), reverse=True))
-                clanes_txt.append(f"  • {c.get('name', '?')} (Nv.{c.get('clanLevel', '?')}, {len(miembros_c)} inscritos) [{etiqueta}]: {th_str}")
+                clanes_txt.append(f"  • {c.get('name', '?')} ({ctag}, Nv.{c.get('clanLevel', '?')}, {len(miembros_c)} inscritos) [{etiqueta}]: {th_str}")
             bloques.append("\n".join(clanes_txt))
 
     return bloques
 
-def cmd_cosmo(texto_original):
+def cmd_cosmo(texto_original, chat_id="default"):
     pregunta = texto_original[6:].strip()
     if not pregunta:
-        pregunta = "Preséntate brevemente como Cosmo, el bot del clan Luni, y menciona algunos de tus comandos."
-
-    bloques = []
-    clan_data, err_coc = _obtener_clan_cached()
-
-    if clan_data:
-        miembros = clan_data.get("memberList", [])
-        lista = ", ".join(f"{m.get('name')} (TH{m.get('townHallLevel', '?')}, don:{m.get('donations', 0)})" for m in miembros)
-        bloques.append(
-            f"CLAN {clan_data.get('name', 'Luni')} (Nv.{clan_data.get('clanLevel')}, Liga: {clan_data.get('warLeague', {}).get('name', '?')}, Racha: {clan_data.get('warWinStreak', 0)}):\n"
-            f"Miembros ({len(miembros)}): {lista}"
-        )
-
-        for m in _buscar_miembros_en_texto(pregunta, miembros):
-            perfil = _perfil_vivo(m.get("tag", "").replace("#", ""))
-            if perfil:
-                bloques.append(perfil)
-    elif err_coc:
-        bloques.append(f"AVISO API SUPERCELL: No se pudo leer el clan ({err_coc}). Si es 403, falta actualizar !token.")
+        pregunta = "Preséntate brevemente como Cosmo, el bot del clan Luni, y menciona tus comandos."
 
     q_norm = _norm(pregunta)
+    if q_norm in ("olvidar", "reset", "borrar memoria", "limpiar memoria"):
+        HISTORIAL_COSMO.pop(chat_id or "default", None)
+        return "🔭 *Cosmo:*\nMemoria de conversación borrada."
+
+    historial, ultimo_user_msg = _obtener_historial_cosmo(chat_id)
+    q_tokens = set(q_norm.split())
+
+    # Detectar si es una repregunta o corrección del turno anterior para reinyectar datos en vivo relevantes
+    pistas_seguimiento = (
+        "equivoc", "error", "corrig", "revisa", "verifica", "seguro", "mal",
+        "y sus", "y su", "y los", "y las", "y el", "y la", "y de", "y en",
+        "ese", "esa", "esos", "esas", "ellos", "tambien", "entonces", "ademas", "pero"
+    )
+    es_seguimiento = bool(ultimo_user_msg) and (
+        len(q_tokens) <= 6 or any(p in q_norm for p in pistas_seguimiento)
+    )
+    texto_deteccion = f"{ultimo_user_msg} {pregunta}" if es_seguimiento else pregunta
+    q_det_norm = _norm(texto_deteccion)
+    q_det_tokens = set(q_det_norm.split())
+
+    bloques = []
+
+    # 1. Cargar datos base de Luni
+    clan_luni, err_coc = _obtener_clan_cached()
+    if clan_luni:
+        bloques.append(_resumir_clan_para_ia(clan_luni, etiqueta="NUESTRO CLAN"))
+    elif err_coc:
+        bloques.append(f"AVISO API SUPERCELL: No se pudo leer Luni ({err_coc}). Si es 403, falta actualizar !token.")
+
+    # 2. Determinar clan objetivo (por #TAG, rival de mañana/preparación, clan de CWL, rival actual o Luni)
+    clan_objetivo_data = clan_luni
+    clan_objetivo_tag = TAG_CLAN
+    clan_objetivo_nombre = clan_luni.get("name", "Luni") if clan_luni else "Luni"
+    miembros_objetivo_scouting = clan_luni.get("memberList", []) if clan_luni else []
+    etiqueta_scouting = "Miembros de Luni"
+    cache_suffix_scouting = ""
+
+    tags_detectados = _extraer_tags_coc(pregunta)
+    if not tags_detectados and es_seguimiento:
+        tags_detectados = _extraer_tags_coc(ultimo_user_msg)
+
+    for tag in tags_detectados:
+        if tag == TAG_CLAN:
+            continue
+        c_ext, err_ext = _obtener_clan_por_tag_cached(tag)
+        if c_ext:
+            bloques.append(_resumir_clan_para_ia(c_ext, etiqueta="CLAN CONSULTADO POR ID"))
+            clan_objetivo_data = c_ext
+            clan_objetivo_tag = tag
+            clan_objetivo_nombre = c_ext.get("name", f"#{tag}")
+            miembros_objetivo_scouting = c_ext.get("memberList", [])
+            etiqueta_scouting = "Miembros del clan"
+            cache_suffix_scouting = ""
+        else:
+            p_ext = _perfil_vivo(tag)
+            if p_ext:
+                bloques.append(p_ext)
+            else:
+                bloques.append(f"AVISO CONSULTA #{tag}: No se encontró clan ni jugador con esa etiqueta ({err_ext}).")
+
+    pide_manana = any(
+        f in q_norm for f in (
+            "manana", "dia siguiente", "siguiente dia", "proximo dia",
+            "proxima guerra", "proximo rival", "siguiente rival", "proximo clan",
+            "siguiente clan", "en preparacion", "preparacion", "proximo enfrentamiento"
+        )
+    )
+    if not pide_manana and es_seguimiento and "hoy" not in q_tokens:
+        pide_manana = any(
+            f in q_det_norm for f in (
+                "manana", "dia siguiente", "siguiente dia", "proximo rival",
+                "siguiente rival", "proximo clan", "siguiente clan", "preparacion"
+            )
+        )
+
+    menciona_rival = bool(
+        q_det_tokens & {"enemigo", "enemigos", "rival", "rivales", "oponente", "oponentes", "contrario"}
+    )
+
+    # 2a. Si pregunta por el día siguiente / preparación
+    if clan_objetivo_tag == TAG_CLAN and pide_manana:
+        g_prep = _obtener_guerra_preparacion()
+        if g_prep:
+            rv = g_prep.get("opponent", {})
+            rv_tag = rv.get("tag", "").replace("#", "").upper()
+            dia_p = g_prep.get("diaCWL", "?")
+            etq_dia = f"DÍA {dia_p} CWL (EN PREPARACIÓN)" if g_prep.get("isCWL") else "GUERRA EN PREPARACIÓN"
+            if rv_tag:
+                c_rv, _ = _obtener_clan_por_tag_cached(rv_tag)
+                if c_rv:
+                    bloques.append(_resumir_clan_para_ia(c_rv, etiqueta=f"CLAN RIVAL DEL {etq_dia}"))
+                    clan_objetivo_data = c_rv
+                clan_objetivo_tag = rv_tag
+                clan_objetivo_nombre = rv.get("name", c_rv.get("name", "Rival") if c_rv else "Rival")
+                rv_alineados = rv.get("members", [])
+                if rv_alineados:
+                    miembros_objetivo_scouting = rv_alineados
+                    etiqueta_scouting = f"Alineados del rival ({etq_dia})"
+                    cache_suffix_scouting = f"_PREP_{dia_p}"
+                elif c_rv:
+                    miembros_objetivo_scouting = c_rv.get("memberList", [])
+                    etiqueta_scouting = "Miembros del clan rival"
+                    cache_suffix_scouting = ""
+        else:
+            bloques.append("AVISO PREPARACIÓN: Actualmente no hay ninguna guerra ni jornada siguiente de CWL en fase de preparación.")
+
+    # 2b. Verificar si nombró algún clan específico del grupo CWL
+    if clan_objetivo_tag == TAG_CLAN:
+        grupo_cwl = _obtener_grupo_cwl_cached()
+        if grupo_cwl and grupo_cwl.get("clans"):
+            q_esp = f" {q_det_norm} "
+            for c in grupo_cwl.get("clans", []):
+                ctag = c.get("tag", "").replace("#", "").upper()
+                cnom_norm = _norm(c.get("name", ""))
+                if ctag and ctag != TAG_CLAN and len(cnom_norm) >= 4 and f" {cnom_norm} " in q_esp:
+                    c_ext, _ = _obtener_clan_por_tag_cached(ctag)
+                    if c_ext:
+                        bloques.append(_resumir_clan_para_ia(c_ext, etiqueta="CLAN RIVAL DE CWL"))
+                        clan_objetivo_data = c_ext
+                        clan_objetivo_tag = ctag
+                        clan_objetivo_nombre = c_ext.get("name", c.get("name", "?"))
+                        miembros_objetivo_scouting = c.get("members", []) or c_ext.get("memberList", [])
+                        etiqueta_scouting = "Inscritos en CWL del clan"
+                        cache_suffix_scouting = "_CWL"
+                    break
+
+    # 2c. Si mencionó "enemigo/rival" sin especificar otro clan, apuntar al rival actual
+    if clan_objetivo_tag == TAG_CLAN and menciona_rival:
+        g_act = obtener_datos_guerra()
+        if g_act.get("state") != "notInWar":
+            rv = g_act.get("opponent", {})
+            rv_tag = rv.get("tag", "").replace("#", "").upper()
+            if rv_tag:
+                c_rv, _ = _obtener_clan_por_tag_cached(rv_tag)
+                if c_rv:
+                    bloques.append(_resumir_clan_para_ia(c_rv, etiqueta="CLAN ENEMIGO ACTUAL"))
+                    clan_objetivo_data = c_rv
+                clan_objetivo_tag = rv_tag
+                clan_objetivo_nombre = rv.get("name", c_rv.get("name", "Rival") if c_rv else "Rival")
+                rv_alineados = rv.get("members", [])
+                if rv_alineados:
+                    miembros_objetivo_scouting = rv_alineados
+                    etiqueta_scouting = "Alineados del rival actual"
+                    cache_suffix_scouting = f"_WAR_{g_act.get('diaCWL', 'N')}"
+                elif c_rv:
+                    miembros_objetivo_scouting = c_rv.get("memberList", [])
+                    etiqueta_scouting = "Miembros del clan rival"
+                    cache_suffix_scouting = ""
+
+                pos_match = re.search(r"(?:#|numero\s+|puesto\s+|top\s+|al\s+|el\s+)(\d{1,2})\b", q_norm if "#" not in pregunta else pregunta.lower())
+                if pos_match:
+                    pos_buscada = int(pos_match.group(1))
+                    rv_m = next((m for m in rv_alineados if m.get("mapPosition") == pos_buscada), None)
+                    if rv_m:
+                        perfil_rv = _perfil_vivo(rv_m.get("tag", "").replace("#", ""))
+                        if perfil_rv:
+                            bloques.append(f"(POSICIÓN #{pos_buscada} DEL CLAN ENEMIGO)\n{perfil_rv}")
+
+    # 3. Buscar perfiles de jugadores mencionados por nombre (en el clan objetivo y en Luni)
+    jugadores_cargados = set()
+    for fuente_clan in [clan_objetivo_data, clan_luni]:
+        if not fuente_clan:
+            continue
+        miembros_f = fuente_clan.get("memberList", [])
+        for m in _buscar_miembros_en_texto(texto_deteccion, miembros_f):
+            mtag = m.get("tag", "").replace("#", "").upper()
+            if mtag and mtag not in jugadores_cargados:
+                perfil = _perfil_vivo(mtag)
+                if perfil:
+                    bloques.append(perfil)
+                    jugadores_cargados.add(mtag)
+
+    # 4. Ranking de tropas / héroes / hechizos / asedios específicos
+    unidades = _detectar_unidades_en_pregunta(pregunta)
+    es_pregunta_ranking_clan = (
+        not jugadores_cargados
+        or any(w in q_norm for w in ("quien", "quienes", "mas nivel", "mas alto", "mas alta", "mejor", "mejores", "top", "ranking", "del clan", "tienen", "niveles", "en el clan"))
+    )
+    miembros_obj = clan_objetivo_data.get("memberList", []) if clan_objetivo_data else miembros_objetivo_scouting
+
+    if unidades and miembros_obj and es_pregunta_ranking_clan:
+        for nombre_es, tipo, api_names in unidades:
+            bloques.append(
+                _generar_ranking_unidad_para_ia(
+                    clan_objetivo_nombre, clan_objetivo_tag, miembros_obj, nombre_es, tipo, api_names
+                )
+            )
+    elif not unidades and miembros_obj and ("heroes" in q_tokens or "heroe" in q_tokens) and es_pregunta_ranking_clan:
+        rank_h = _generar_ranking_heroes_general_para_ia(clan_objetivo_nombre, clan_objetivo_tag, miembros_obj)
+        if rank_h:
+            bloques.append(rank_h)
+
+    # 5. Análisis táctico general de tropas/supertropas para deducir ataques y recomendar castillos
+    pistas_tacticas = (
+        "castillo", "castillos", "rellen", "defensa", "defensas", "con que atac", "como atac",
+        "suelen atac", "van a atac", "estrategia", "estilo", "consejo", "recomend", "deduc",
+        "supertropa", "supertropas", "al maximo", "al minimo", "que tropas", "niveles de tropas",
+        "analiza", "scoute", "predic", "que poner en", "que donar"
+    )
+    pide_analisis_tactico = any(p in q_norm for p in pistas_tacticas)
+    if not pide_analisis_tactico and es_seguimiento and any(p in q_det_norm for p in ("castillo", "castillos", "rellen", "como atac", "con que atac", "supertropas")):
+        pide_analisis_tactico = True
+
+    if pide_analisis_tactico:
+        # Si pidió consejos de castillo/defensa sin nombrar clan, intentar analizar al rival de mañana o de hoy
+        if clan_objetivo_tag == TAG_CLAN and any(p in q_norm for p in ("castillo", "castillos", "rellen", "defensa", "defensas", "van a atac", "como atac", "con que atac")):
+            g_auto = _obtener_guerra_preparacion() or obtener_datos_guerra()
+            if g_auto and g_auto.get("state") != "notInWar":
+                rv = g_auto.get("opponent", {})
+                rv_tag = rv.get("tag", "").replace("#", "").upper()
+                if rv_tag:
+                    clan_objetivo_tag = rv_tag
+                    clan_objetivo_nombre = rv.get("name", "Rival")
+                    miembros_objetivo_scouting = rv.get("members", [])
+                    etq_st = "en preparación" if g_auto.get("state") == "preparation" else "actual"
+                    etiqueta_scouting = f"Alineados del rival {etq_st}"
+                    cache_suffix_scouting = f"_AUTO_{g_auto.get('state')}_{g_auto.get('diaCWL', 'N')}"
+
+        if miembros_objetivo_scouting:
+            analisis_tac = _generar_analisis_tactico_rival_para_ia(
+                clan_objetivo_nombre,
+                clan_objetivo_tag,
+                miembros_objetivo_scouting,
+                etiqueta_roster=etiqueta_scouting,
+                cache_suffix=cache_suffix_scouting
+            )
+            if analisis_tac:
+                bloques.append(analisis_tac)
+
+    # 6. Contexto de guerra / CWL / grupo CWL si aplica
     palabras_batalla = (
-        "guerra", "cwl", "liga", "rival", "rivales", "ataque", "ataques", "atacar", "atacado",
+        "guerra", "cwl", "liga", "rival", "rivales", "enemigo", "enemigos", "ataque", "ataques", "atacar", "atacado",
         "falta", "faltan", "pendiente", "marcador", "estrella", "estrellas", "tiempo", "time",
         "hora", "horas", "termina", "queda", "quedan", "dia", "dias", "podio", "mvp", "limpieza",
         "resultado", "resultados", "manco", "mejor", "peor", "ganando", "perdiendo", "vamos",
-        "clanes", "enfrent", "grupo", "oponente", "th", "ths", "ayuntamiento", "tabla", "ronda"
+        "clanes", "enfrent", "grupo", "oponente", "th", "ths", "ayuntamiento", "tabla", "ronda",
+        "manana", "siguiente", "preparacion", "castillo", "castillos", "hoy"
     )
     palabras_grupo_cwl = (
         "clanes", "grupo", "enfrent", "rivales", "oponente", "oponentes", "th", "ths",
         "ayuntamiento", "ayuntamientos", "toca", "tocan", "proximo", "siguiente", "siguientes",
-        "tabla", "cwl", "liga"
+        "tabla", "cwl", "liga", "manana"
     )
 
-    if any(p in q_norm for p in palabras_batalla):
-        necesita_grupo = any(p in q_norm for p in palabras_grupo_cwl)
+    if any(p in q_det_norm for p in palabras_batalla):
+        necesita_grupo = any(p in q_det_norm for p in palabras_grupo_cwl)
         bloques.extend(_construir_contexto_batalla_y_cwl(incluir_clanes_cwl=necesita_grupo))
 
     system_msg = (
@@ -529,20 +1188,32 @@ def cmd_cosmo(texto_original):
         "- PROHIBIDO burlarte, ser sarcástico, criticar jugadores o decir que alguien es malo o flojo.\n"
         "- Si analizas estadísticas o derrotas, hazlo de forma objetiva, constructiva y alentadora, sin señalar ni herir a nadie.\n"
         "- Si alguien hace una pregunta en tono de broma para señalar al 'peor' o 'más manco', responde breve y con respeto sin atacar a ningún miembro.\n"
+        "- Si el usuario te corrige o sigue la charla anterior, revisa los datos en vivo actuales y responde con continuidad reconociendo el ajuste si corresponde.\n"
         "- REGLA DE LÍDER: Cualquier cuenta de Ingrid (Ingrid, Queen Ingrid, Princess Ingrid, etc.) es la líder del clan. "
         "Trátala SIEMPRE con absoluto respeto, nunca bromeés sobre ella, nunca digas que debe carrear y NO la menciones si el usuario no preguntó por ella.\n"
         "- Formato WhatsApp: usa *negritas* con un solo asterisco (nunca **doble** ni ##) y usa '• ' para listas (nunca '* ').\n"
-        "TUS COMANDOS REALES: !time / !tiempo, !guerra, !cwl, !resultados, !ataques, !podio, !limpieza, !rival, !historial, !tropas y !cosmo.\n"
+        "TUS CAPACIDADES REALES (reconócelas siempre como tuyas):\n"
+        "- Comandos: !time / !tiempo, !guerra, !cwl, !resultados, !ataques, !podio, !limpieza, !rival, !historial, !tropas y !cosmo (y '!cosmo olvidar' para reiniciar memoria).\n"
+        "- SÍ puedes consultar en vivo a Luni, al clan enemigo actual, al rival del día siguiente en preparación, a los 8 clanes de la CWL y a CUALQUIER clan o jugador externo si te dan su #TAG.\n"
+        "- SÍ puedes analizar tropas al máximo y supertropas activas de un clan enemigo para estimar si atacan más por aire o tierra y recomendar rellenos de castillo defensivo "
+        "(Gólem de Hielo, Sabueso de Hielo, Cazadoras de Héroes, Superesbirros, Horno, Arqueras, etc.). Cuando hagas esa deducción, aclara brevemente que es una estimación basada en niveles y supertropas activas.\n"
         "DATOS DE SUPERCELL: Todo lo del bloque DATOS EN VIVO DE SUPERCELL son datos reales y públicos del juego. "
-        "Úsalos exactamente como vienen (sin inventar números) y usa nombres oficiales en español "
+        "Úsalos exactamente como vienen (sin inventar números ni jugadores) y usa nombres oficiales en español "
         "(Rey Bárbaro, Reina Arquera, Gran Centinela, Campeona Real, Príncipe Esbirro, Duque Dragón)."
     )
 
     prompt = f"DATOS EN VIVO DE SUPERCELL:\n{chr(10).join(bloques)}\n\nPREGUNTA:\n{pregunta}"
-    respuesta, error = llamar_groq(prompt, system_instruction=system_msg, max_tokens=900, temperature=0.35)
+    respuesta, error = llamar_groq(
+        prompt,
+        system_instruction=system_msg,
+        max_tokens=1100,
+        temperature=0.35,
+        history=historial
+    )
     if respuesta:
         respuesta = re.sub(r"(?m)^\s*\*\s+", "• ", respuesta)
         respuesta = respuesta.replace("**", "*")
+        _guardar_turno_cosmo(chat_id, pregunta, respuesta)
         return f"🔭 *Cosmo:*\n{respuesta}"
 
     return f"🔭 No pude conectar con Groq ({error})."
@@ -1583,7 +2254,7 @@ def procesar_mensajes():
                         elif comando == "!rival": enviar_whatsapp(chat_id, cmd_rival())
                         elif comando == "!historial": enviar_whatsapp(chat_id, cmd_historial())
                         elif comando == "!tropas" or comando.startswith("!tropas "): enviar_whatsapp(chat_id, cmd_tropas(comando))
-                        elif comando == "!cosmo" or comando.startswith("!cosmo "): enviar_whatsapp(chat_id, cmd_cosmo(texto_limpio))
+                        elif comando == "!cosmo" or comando.startswith("!cosmo "): enviar_whatsapp(chat_id, cmd_cosmo(texto_limpio, chat_id=chat_id))
                         elif comando == "!ip": enviar_whatsapp(chat_id, f"🌐 Mi IP local es: {requests.get('https://api.ipify.org').text}")
                         elif comando.startswith("!token "):
                             nuevo_token = texto_limpio[7:].strip()
