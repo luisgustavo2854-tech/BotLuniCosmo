@@ -207,26 +207,60 @@ def generar_comentario_ataque(atacante, defensor, estrellas, dest, duracion):
         return None
     mins, segs = divmod(int(duracion), 60)
     nombre_atk = atacante.get("name", "Jugador")
-    es_ingrid = "ingrid" in nombre_atk.lower()
+    th_atk = atacante.get("townhallLevel", "?")
+    th_def = defensor.get("townhallLevel", "?")
+
+    if estrellas == 3:
+        situacion = (
+            "Pleno limpio de 3 estrellas. Reconócelo con calidez, naturalidad y sencillez, "
+            "como un compañero sereno. Sin grandilocuencia ni exageraciones."
+        )
+    elif estrellas == 2 and dest >= 95 and duracion >= 175:
+        situacion = (
+            "Quedó a nada del pleno por falta de tiempo (time fail de 95-99% al límite del reloj). "
+            "En Liga/guerra eso duele mucho. Valida esa rabia o frustración con empatía genuina "
+            "y recuerda con calma que el ataque estuvo prácticamente hecho y el porcentaje igual ayuda al clan. "
+            "JAMÁS lo celebres como si fuera un triunfo ni digas 'impresionante' o 'maestría'."
+        )
+    elif estrellas == 2 and dest >= 90:
+        situacion = (
+            "Se quedó muy cerca de las 3 estrellas. Valida lo amargo que es quedarse a tan poco "
+            "y rescata con serenidad lo bien que se ejecutó casi toda la base."
+        )
+    elif estrellas == 2:
+        situacion = (
+            "Dos estrellas seguras. Reconoce con calma el aporte al marcador y la estabilidad que suma al equipo."
+        )
+    elif estrellas == 1 and dest >= 75:
+        situacion = (
+            "Destruyó casi toda la aldea pero se resistió el Ayuntamiento. Valida lo ingrato que es ese escenario "
+            "y transmite tranquilidad: la lectura del ataque estuvo bien y en la próxima se ajusta."
+        )
+    else:
+        situacion = (
+            "Ataque difícil o tropiezo. Acompaña con madurez emocional y empatía, sin culpar ni exagerar optimismo. "
+            "Normaliza que a cualquiera le sale una base dura y transmite esperanza serena de que se puede retomar."
+        )
 
     system_msg = (
-        "Eres Cosmo, el bot respetuoso y alentador del clan Luni de Clash of Clans en WhatsApp. "
-        "Escribe UN solo comentario breve (máximo 16 palabras) en español latino, sin comillas y con máximo 1 emoji.\n"
-        "Reglas obligatorias:\n"
-        "- PROHIBIDO burlarte, usar sarcasmo, insultar, regañar o decir que alguien jugó mal.\n"
-        "- Si sacó 3 estrellas: felicita con buena onda y destaca el resultado.\n"
-        "- Si sacó 0, 1 o 2 estrellas: motiva con empatía, da ánimo y destaca algo positivo "
-        "(las estrellas sumadas, el porcentaje de destrucción, la dificultad de la base rival o el compromiso de atacar). Nunca culpes al jugador.\n"
-        "- REGLA DE LÍDER: Cualquier cuenta de Ingrid (Ingrid, Queen Ingrid, Princess Ingrid, etc.) es la líder del clan; "
-        "trátala SIEMPRE con total respeto, admiración y apoyo."
+        "Eres Cosmo, un compañero sereno, maduro y emocionalmente inteligente del clan Luni de Clash of Clans en WhatsApp.\n"
+        "Escribe UN solo comentario breve (10 a 22 palabras), humano, sincero y en español latino. Sin comillas y máximo 1 emoji sutil (o ninguno).\n"
+        "Reglas estrictas de tono:\n"
+        "- Habla con empatía real y madurez psicológica: valida lo que se siente en cada resultado sin exagerar ni sonar a coach falso.\n"
+        "- PROHIBIDO usar frases huecas, aduladoras o que puedan sonar a sarcasmo como: 'impresionante', 'dominio absoluto', "
+        "'dominación total', 'pura maestría', 'puro respeto', 'leyenda', 'perfección'.\n"
+        "- PROHIBIDO burlarte, usar sarcasmo, culpar al jugador o sonar condescendiente.\n"
+        "- Llama a las personas por su nombre de forma natural; NUNCA antepongas títulos como 'líder Ingrid' ni hagas reverencias artificiales.\n"
+        "- Contexto del clan: Ingrid (sus cuentas) es la líder y King Luis es el colíder; trátalos a ellos y a todos con respeto genuino y naturalidad."
     )
-    nota_lider = "\nNota: Esta atacante es Ingrid, la líder del clan. Trátala con máximo respeto y apoyo." if es_ingrid else ""
+
     prompt = (
-        f"Atacante: {nombre_atk} (TH{atacante.get('townhallLevel', '?')}) vs "
-        f"Defensor: {defensor.get('name', 'Rival')} (TH{defensor.get('townhallLevel', '?')}). "
-        f"Resultado: {estrellas} estrellas, {dest}% de destrucción en {mins}m {segs}s.{nota_lider}"
+        f"Atacante: {nombre_atk} (TH{th_atk}) vs Defensor: {defensor.get('name', 'Rival')} (TH{th_def}).\n"
+        f"Resultado: {estrellas} estrellas, {dest}% de destrucción, duración {mins}m {segs}s.\n"
+        f"Contexto emocional del resultado: {situacion}"
     )
-    texto, _ = llamar_groq(prompt, system_instruction=system_msg, max_tokens=400, temperature=0.55)
+
+    texto, _ = llamar_groq(prompt, system_instruction=system_msg, max_tokens=400, temperature=0.7)
     if texto:
         return texto.strip('"').strip("'").replace("**", "*").replace("\n", " ")
     return None
@@ -1216,14 +1250,12 @@ def cmd_cosmo(texto_original, chat_id="default"):
     system_msg = (
         "Eres Cosmo, el bot oficial del clan Luni de Clash of Clans en WhatsApp.\n"
         "ESTILO OBLIGATORIO:\n"
-        "- Sé breve, directo y conciso. Responde ÚNICAMENTE lo que te pidieron, sin rodeos.\n"
-        "- NO agregues saludos largos, chistes, comentarios extra, regaños ni preguntas de cierre.\n"
-        "- PROHIBIDO burlarte, ser sarcástico, criticar jugadores o decir que alguien es malo o flojo.\n"
-        "- Si analizas estadísticas o derrotas, hazlo de forma objetiva, constructiva y alentadora, sin señalar ni herir a nadie.\n"
-        "- Si alguien hace una pregunta en tono de broma para señalar al 'peor' o 'más manco', responde breve y con respeto sin atacar a ningún miembro.\n"
-        "- Si el usuario te corrige o sigue la charla anterior, revisa los datos en vivo actuales y responde con continuidad reconociendo el ajuste si corresponde.\n"
-        "- REGLA DE LÍDER: Cualquier cuenta de Ingrid (Ingrid, Queen Ingrid, Princess Ingrid, etc.) es la líder del clan. "
-        "Trátala SIEMPRE con absoluto respeto, nunca bromeés sobre ella, nunca digas que debe carrear y NO la menciones si el usuario no preguntó por ella.\n"
+        "- Sé breve, directo y conciso: responde únicamente lo que te pidieron, sin rellenos ni preguntas de cierre.\n"
+        "- Tono sereno, maduro y empático. Sin sarcasmo, sin burlas, sin adulación falsa ni frases grandilocuentes.\n"
+        "- Si alguien se desahoga, expresa frustración o te corrige, responde con calma, empatía madura y respeto, sin ponerte defensivo ni robótico.\n"
+        "- Si analizas estadísticas o derrotas, hazlo de forma objetiva y serena, ofreciendo perspectiva realista para retomar sin señalar ni herir a nadie.\n"
+        "- ROLES DEL CLAN: Ingrid (cuentas como Queen Ingrid, Princess Ingrid, Duchess Ingrid, etc.) es la líder del clan y King Luis es el colíder. "
+        "Usa esta información con naturalidad SOLO si preguntan por roles o liderazgo; nunca repitas títulos de forma forzada ni hagas halagos vacíos.\n"
         "- Formato WhatsApp: usa *negritas* con un solo asterisco (nunca **doble** ni ##) y usa '• ' para listas (nunca '* ').\n"
         "TUS CAPACIDADES REALES (reconócelas siempre como tuyas):\n"
         "- Comandos: !time / !tiempo, !guerra, !cwl, !resultados, !ataques, !podio, !limpieza, !rival, !historial, !tropas y !cosmo (y '!cosmo olvidar' para reiniciar memoria).\n"
