@@ -206,7 +206,7 @@ def llamar_groq(prompt, system_instruction=None, max_tokens=1024, temperature=0.
 # Cachés y memoria conversacional para !cosmo
 CLAN_CACHE = {}           # tag -> (ts, data)
 CLAN_PROFILES_CACHE = {}  # cache_key -> (ts, [perfiles compactos])
-CLASH_BASES_CACHE = {}    # tag -> (ts, texto)
+CLASHKING_CACHE = {}      # tag -> (ts, texto)
 CWL_GROUP_CACHE = None
 CWL_GROUP_TS = 0
 
@@ -422,62 +422,48 @@ def _obtener_guerra_cwl_por_dia(dia_num):
             return g
     return None
 
-def _consultar_clash_bases(tag_sin_hash):
+def _consultar_clashking_battlelog(tag_sin_hash):
     tag = tag_sin_hash.replace("#", "").upper().strip()
-    url = f"https://clash-bases.com/army-finder?tag={tag}"
+    if not tag:
+        return None
     ahora = time.time()
-    cached = CLASH_BASES_CACHE.get(tag)
+    cached = CLASHKING_CACHE.get(tag)
     if cached and (ahora - cached[0]) < 600:
         return cached[1]
 
-    headers_web = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9,es;q=0.8",
-    }
-
+    url = f"https://api.clashk.ing/v2/player/%23{tag}/battlelog/history"
     try:
-        res = requests.get(url, headers=headers_web, timeout=12)
+        res = requests.get(url, headers={"Accept": "application/json"}, timeout=15)
         if res.status_code != 200:
-            resumen = f"Clash Bases ({url}): respuesta HTTP {res.status_code} desde el servidor."
+            resumen = f"ClashKing battlelog (#{tag}): sin historial disponible o respuesta HTTP {res.status_code}."
         else:
-            html = res.text
-            baja = html.lower()
-            if "just a moment" in baja or "cf-browser-verification" in baja or "challenge-platform" in baja:
-                resumen = f"Clash Bases ({url}): protegida con verificación anti-bot en el servidor; usa el enlace directo."
+            payload = res.json()
+            items = payload.get("items") if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+            if not items:
+                resumen = f"ClashKing battlelog (#{tag}): no hay batallas almacenadas en este momento."
             else:
-                texto_limpio = re.sub(r"<script.*?>.*?</script>", " ", html, flags=re.DOTALL | re.IGNORECASE)
-                texto_limpio = re.sub(r"<style.*?>.*?</style>", " ", texto_limpio, flags=re.DOTALL | re.IGNORECASE)
-                texto_limpio = re.sub(r"<[^>]+>", " ", texto_limpio)
-                texto_limpio = re.sub(r"\s+", " ", texto_limpio).strip()
-
-                pistas_tropas = [
-                    "dragon", "pekka", "root rider", "thrower", "balloon", "hog rider",
-                    "miner", "yeti", "witch", "golem", "bowler", "healer", "lava hound",
-                    "ice golem", "valkyrie", "minion", "wizard", "archer", "barbarian",
-                    "druid", "furnace", "clone", "invisibility", "lightning", "rage", "freeze"
-                ]
-                hallazgos = []
-                for pt in pistas_tropas:
-                    idx = texto_limpio.lower().find(pt)
-                    if idx != -1:
-                        ini = max(0, idx - 35)
-                        fin = min(len(texto_limpio), idx + 90)
-                        hallazgos.append(texto_limpio[ini:fin].strip())
-                        if len(hallazgos) >= 5:
-                            break
-
-                if hallazgos:
-                    resumen = f"Clash Bases ({url}) — extracto visible: {' | '.join(hallazgos)}"
-                else:
-                    resumen = f"Clash Bases ({url}): página cargada sin detalle de ejércitos en HTML inicial (probablemente se cargan con JS); usa el enlace directo."
+                lineas = []
+                for it in items[:6]:
+                    if not isinstance(it, dict):
+                        continue
+                    est = it.get("stars", "?")
+                    dest = it.get("destructionPercentage", "?")
+                    dur = it.get("duration", 0)
+                    mins, segs = divmod(int(dur), 60) if isinstance(dur, (int, float)) else (0, 0)
+                    modo = it.get("battleType") or it.get("type") or it.get("warType") or ""
+                    extra = f" [{modo}]" if modo else ""
+                    lineas.append(f"• {est}⭐ ({dest}%) en {mins}m {segs}s{extra}")
+                resumen = (
+                    f"ClashKing battlelog (#{tag}) — {len(items)} registros guardados (mostrando {len(lineas)}):\n"
+                    + ("\n".join(lineas) if lineas else "Sin detalle legible en los registros.")
+                )
     except Exception as e:
-        resumen = f"Clash Bases ({url}): no se pudo consultar directamente ({str(e)[:80]}); usa el enlace directo."
+        resumen = f"ClashKing battlelog (#{tag}): error al consultar ({str(e)[:80]})."
 
-    if len(CLASH_BASES_CACHE) >= 8 and tag not in CLASH_BASES_CACHE:
-        mas_viejo = min(CLASH_BASES_CACHE, key=lambda k: CLASH_BASES_CACHE[k][0])
-        CLASH_BASES_CACHE.pop(mas_viejo, None)
-    CLASH_BASES_CACHE[tag] = (ahora, resumen)
+    if len(CLASHKING_CACHE) >= 8 and tag not in CLASHKING_CACHE:
+        mas_viejo = min(CLASHKING_CACHE, key=lambda k: CLASHKING_CACHE[k][0])
+        CLASHKING_CACHE.pop(mas_viejo, None)
+    CLASHKING_CACHE[tag] = (ahora, resumen)
     return resumen
 
 def _extraer_tags_coc(texto):
@@ -755,7 +741,7 @@ def _buscar_miembros_en_texto(pregunta, miembros):
         "tropas", "tropa", "lista", "nuestro", "guerra", "liga", "tiempo", "clanes", "estrellas",
         "enemigo", "rival", "oponente", "dragon", "king", "queen", "dark", "lord", "master",
         "castillo", "castillos", "manana", "siguiente", "preparacion", "ataque", "atacan",
-        "actual", "altas", "niveles", "entonces", "darme", "puedes", "clashbases", "bases", "mazo", "mazos"
+        "actual", "altas", "niveles", "entonces", "darme", "puedes", "clashking", "battlelog", "historial"
     }
     encontrados = []
 
@@ -777,7 +763,7 @@ def _buscar_miembros_en_texto(pregunta, miembros):
     encontrados.sort(key=lambda x: x[0], reverse=True)
     return [m for _, m in encontrados[:2]]
 
-def _perfil_vivo(tag_sin_hash, incluir_clash_bases=False):
+def _perfil_vivo(tag_sin_hash, incluir_battlelog=False):
     tag_limpio = tag_sin_hash.replace("#", "").upper().strip()
     res = consultar_api_coc(f"players/%23{tag_limpio}")
     if not res or res.status_code != 200:
@@ -798,12 +784,11 @@ def _perfil_vivo(tag_sin_hash, incluir_clash_bases=False):
 
     clan_j = d.get("clan", {}).get("name", "Sin clan")
     tag_real = d.get("tag", f"#{tag_limpio}").replace("#", "").upper()
-    link_bases = f"https://clash-bases.com/army-finder?tag={tag_real}"
     st_linea = f"\n- Supertropas activas: {', '.join(supertropas)}" if supertropas else ""
-    cb_linea = f"\n- {_consultar_clash_bases(tag_real)}" if incluir_clash_bases else f"\n- Clash Bases: {link_bases}"
+    ck_linea = f"\n- {_consultar_clashking_battlelog(tag_real)}" if incluir_battlelog else ""
     return (
         f"PERFIL DE {d.get('name')} ({d.get('tag', '')}, Clan: {clan_j}, TH{d.get('townHallLevel')}, {d.get('trophies', 0)} copas, {d.get('warStars', 0)}⭐ guerra):\n"
-        f"- Héroes: {' | '.join(heroes) if heroes else 'Ninguno'}{st_linea}{cb_linea}\n"
+        f"- Héroes: {' | '.join(heroes) if heroes else 'Ninguno'}{st_linea}{ck_linea}\n"
         f"- Tropas/Asedios/Mascotas: {', '.join(tropas)}\n"
         f"- Hechizos: {', '.join(hechizos)}"
     )
@@ -994,8 +979,8 @@ def cmd_cosmo(texto_original, chat_id="default"):
 
     historial, ultimo_user_msg = _obtener_historial_cosmo(chat_id)
     q_tokens = set(q_norm.split())
-    pide_clash_bases = any(
-        p in q_norm for p in ("clash bases", "clashbases", "army finder", "mazo", "mazos", "ejercito", "ejercitos", "con que ataca")
+    pide_battlelog = any(
+        p in q_norm for p in ("clashking", "clash king", "battlelog", "historial", "batallas", "ultimos ataques", "ataques previos")
     )
 
     pistas_seguimiento = (
@@ -1045,7 +1030,7 @@ def cmd_cosmo(texto_original, chat_id="default"):
             etiqueta_scouting = "Miembros del clan"
             cache_suffix_scouting = ""
         else:
-            p_ext = _perfil_vivo(tag, incluir_clash_bases=pide_clash_bases)
+            p_ext = _perfil_vivo(tag, incluir_battlelog=pide_battlelog)
             if p_ext:
                 bloques.append(p_ext)
             else:
@@ -1155,7 +1140,7 @@ def cmd_cosmo(texto_original, chat_id="default"):
                 pos_buscada = int(pos_match.group(1))
                 rv_m = next((m for m in rv_alineados if m.get("mapPosition") == pos_buscada), None)
                 if rv_m:
-                    perfil_rv = _perfil_vivo(rv_m.get("tag", "").replace("#", ""), incluir_clash_bases=pide_clash_bases)
+                    perfil_rv = _perfil_vivo(rv_m.get("tag", "").replace("#", ""), incluir_battlelog=pide_battlelog)
                     if perfil_rv:
                         bloques.append(f"(POSICIÓN #{pos_buscada} DEL CLAN ENEMIGO)\n{perfil_rv}")
 
@@ -1168,13 +1153,13 @@ def cmd_cosmo(texto_original, chat_id="default"):
         for m in _buscar_miembros_en_texto(texto_deteccion, miembros_f):
             mtag = m.get("tag", "").replace("#", "").upper()
             if mtag and mtag not in jugadores_cargados:
-                perfil = _perfil_vivo(mtag, incluir_clash_bases=pide_clash_bases)
+                perfil = _perfil_vivo(mtag, incluir_battlelog=pide_battlelog)
                 if perfil:
                     bloques.append(perfil)
                     jugadores_cargados.add(mtag)
 
-    # 3b. Si piden Clash Bases / mazos / ejércitos de una posición rival específica, cargar su perfil
-    if pide_clash_bases:
+    # 3b. Si piden historial / battlelog de ClashKing para una posición rival específica
+    if pide_battlelog:
         g_spot = _obtener_guerra_preparacion() or obtener_datos_guerra()
         if g_spot and g_spot.get("state") != "notInWar":
             rv_spot = g_spot.get("opponent", {}).get("members", [])
@@ -1185,7 +1170,7 @@ def cmd_cosmo(texto_original, chat_id="default"):
                 if rv_m:
                     mtag = rv_m.get("tag", "").replace("#", "").upper()
                     if mtag and mtag not in jugadores_cargados:
-                        perfil = _perfil_vivo(mtag, incluir_clash_bases=True)
+                        perfil = _perfil_vivo(mtag, incluir_battlelog=True)
                         if perfil:
                             bloques.append(perfil)
                             jugadores_cargados.add(mtag)
@@ -1282,7 +1267,7 @@ def cmd_cosmo(texto_original, chat_id="default"):
         "- Comandos: !time / !tiempo, !guerra, !cwl, !resultados, !ataques, !podio, !limpieza, !rival, !historial, !tropas y !cosmo (y '!cosmo olvidar' para reiniciar memoria).\n"
         "- SÍ puedes consultar en vivo a Luni, al clan enemigo actual, al rival de cualquier día sorteado de la CWL (incluido el día siguiente en preparación), a los 8 clanes de la CWL y a CUALQUIER clan o jugador externo si te dan su #TAG.\n"
         "- SÍ tienes acceso al bloque ANÁLISIS TÁCTICO REAL DE TROPAS cuando aparece abajo: úsalo para responder qué tropas tienen más subidas (con sus niveles exactos Nv.X/Y), estimar si atacan más por aire o tierra y recomendar rellenos de castillo defensivo. Nunca digas que no tienes acceso a esos niveles si el bloque está presente.\n"
-        "- Si la pregunta menciona Clash Bases / army finder / mazos / ejércitos y aparece 'Clash Bases:' en el bloque, usa solo los datos visibles que figuran ahí y entrega el enlace directo (`https://clash-bases.com/army-finder?tag=...`) si no vienen ejércitos cargados en el HTML o hay bloqueo/JS.\n"
+        "- Cuando aparezca 'ClashKing battlelog' en un perfil, resume esos registros directamente en texto en tu respuesta.\n"
         "DATOS DE SUPERCELL: Todo lo del bloque DATOS EN VIVO DE SUPERCELL son datos reales y públicos del juego. "
         "Úsalos exactamente como vienen (sin inventar números ni jugadores) y usa nombres oficiales en español "
         "(Rey Bárbaro, Reina Arquera, Gran Centinela, Campeona Real, Príncipe Esbirro, Duque Dragón)."
