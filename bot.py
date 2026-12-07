@@ -19,7 +19,7 @@ API_TOKEN = os.getenv("API_TOKEN")
 GREEN_API_URL = os.getenv("GREEN_API_URL", "https://7107.api.greenapi.com/waInstance")
 CHAT_ID_GRUPO = os.getenv("CHAT_ID_GRUPO", "") # Se usa para los mensajes autónomos
 
-# IA Groq (para !cosmo y comentarios de ataques)
+# IA Groq (solo para !cosmo)
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip().strip('"').strip("'")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
 
@@ -119,6 +119,7 @@ ESTADO_NORMAL_ANTERIOR = "desconocido"
 ULTIMA_GUERRA_NORMAL = None
 
 ATAQUES_REGISTRADOS = {}
+ATAQUES_RIVALES_REGISTRADOS = {}
 RECORDATORIO_5H_ENVIADO = False
 PODIO_1H_ENVIADO = False
 PERFECTA_ANUNCIADA = False
@@ -201,69 +202,6 @@ def llamar_groq(prompt, system_instruction=None, max_tokens=1024, temperature=0.
             print(f"⚠️ Excepción Groq: {e}")
 
     return None, ultimo_error
-
-def generar_comentario_ataque(atacante, defensor, estrellas, dest, duracion):
-    if not GROQ_API_KEY:
-        return None
-    mins, segs = divmod(int(duracion), 60)
-    nombre_atk = atacante.get("name", "Jugador")
-    th_atk = atacante.get("townhallLevel", "?")
-    th_def = defensor.get("townhallLevel", "?")
-
-    if estrellas == 3:
-        situacion = (
-            "Pleno limpio de 3 estrellas. Reconócelo con calidez, naturalidad y sencillez, "
-            "como un compañero sereno. Sin grandilocuencia ni exageraciones."
-        )
-    elif estrellas == 2 and dest >= 95 and duracion >= 175:
-        situacion = (
-            "Quedó a nada del pleno por falta de tiempo (time fail de 95-99% al límite del reloj). "
-            "En Liga/guerra eso duele mucho. Valida esa rabia o frustración con empatía genuina "
-            "y recuerda con calma que el ataque estuvo prácticamente hecho y el porcentaje igual ayuda al clan. "
-            "JAMÁS lo celebres como si fuera un triunfo ni digas 'impresionante' o 'maestría'."
-        )
-    elif estrellas == 2 and dest >= 90:
-        situacion = (
-            "Se quedó muy cerca de las 3 estrellas. Valida lo amargo que es quedarse a tan poco "
-            "y rescata con serenidad lo bien que se ejecutó casi toda la base."
-        )
-    elif estrellas == 2:
-        situacion = (
-            "Dos estrellas seguras. Reconoce con calma el aporte al marcador y la estabilidad que suma al equipo."
-        )
-    elif estrellas == 1 and dest >= 75:
-        situacion = (
-            "Destruyó casi toda la aldea pero se resistió el Ayuntamiento. Valida lo ingrato que es ese escenario "
-            "y transmite tranquilidad: la lectura del ataque estuvo bien y en la próxima se ajusta."
-        )
-    else:
-        situacion = (
-            "Ataque difícil o tropiezo. Acompaña con madurez emocional y empatía, sin culpar ni exagerar optimismo. "
-            "Normaliza que a cualquiera le sale una base dura y transmite esperanza serena de que se puede retomar."
-        )
-
-    system_msg = (
-        "Eres Cosmo, un compañero sereno, maduro y emocionalmente inteligente del clan Luni de Clash of Clans en WhatsApp.\n"
-        "Escribe UN solo comentario breve (10 a 22 palabras), humano, sincero y en español latino. Sin comillas y máximo 1 emoji sutil (o ninguno).\n"
-        "Reglas estrictas de tono:\n"
-        "- Habla con empatía real y madurez psicológica: valida lo que se siente en cada resultado sin exagerar ni sonar a coach falso.\n"
-        "- PROHIBIDO usar frases huecas, aduladoras o que puedan sonar a sarcasmo como: 'impresionante', 'dominio absoluto', "
-        "'dominación total', 'pura maestría', 'puro respeto', 'leyenda', 'perfección'.\n"
-        "- PROHIBIDO burlarte, usar sarcasmo, culpar al jugador o sonar condescendiente.\n"
-        "- Llama a las personas por su nombre de forma natural; NUNCA antepongas títulos como 'líder Ingrid' ni hagas reverencias artificiales.\n"
-        "- Contexto del clan: Ingrid (sus cuentas) es la líder y King Luis es el colíder; trátalos a ellos y a todos con respeto genuino y naturalidad."
-    )
-
-    prompt = (
-        f"Atacante: {nombre_atk} (TH{th_atk}) vs Defensor: {defensor.get('name', 'Rival')} (TH{th_def}).\n"
-        f"Resultado: {estrellas} estrellas, {dest}% de destrucción, duración {mins}m {segs}s.\n"
-        f"Contexto emocional del resultado: {situacion}"
-    )
-
-    texto, _ = llamar_groq(prompt, system_instruction=system_msg, max_tokens=400, temperature=0.7)
-    if texto:
-        return texto.strip('"').strip("'").replace("**", "*").replace("\n", " ")
-    return None
 
 # Cachés y memoria conversacional para !cosmo
 CLAN_CACHE = {}           # tag -> (ts, data)
@@ -758,7 +696,7 @@ def _buscar_miembros_en_texto(pregunta, miembros):
         "tropas", "tropa", "lista", "nuestro", "guerra", "liga", "tiempo", "clanes", "estrellas",
         "enemigo", "rival", "oponente", "dragon", "king", "queen", "dark", "lord", "master",
         "castillo", "castillos", "manana", "siguiente", "preparacion", "ataque", "atacan",
-        "actual", "altas", "niveles", "entonces", "darme", "puedes"
+        "actual", "altas", "niveles", "entonces", "darme", "puedes", "clashspot", "mazo", "mazos"
     }
     encontrados = []
 
@@ -781,7 +719,8 @@ def _buscar_miembros_en_texto(pregunta, miembros):
     return [m for _, m in encontrados[:2]]
 
 def _perfil_vivo(tag_sin_hash):
-    res = consultar_api_coc(f"players/%23{tag_sin_hash}")
+    tag_limpio = tag_sin_hash.replace("#", "").upper().strip()
+    res = consultar_api_coc(f"players/%23{tag_limpio}")
     if not res or res.status_code != 200:
         return None
     d = res.json()
@@ -799,9 +738,12 @@ def _perfil_vivo(tag_sin_hash):
     hechizos = [f"{s.get('name')} Nv.{s.get('level')}" for s in d.get("spells", []) if s.get("village") == "home"]
 
     clan_j = d.get("clan", {}).get("name", "Sin clan")
+    tag_real = d.get("tag", f"#{tag_limpio}").replace("#", "").upper()
+    link_spot = f"https://clashspot.net/en/player/{tag_real}/battles"
     st_linea = f"\n- Supertropas activas: {', '.join(supertropas)}" if supertropas else ""
     return (
         f"PERFIL DE {d.get('name')} ({d.get('tag', '')}, Clan: {clan_j}, TH{d.get('townHallLevel')}, {d.get('trophies', 0)} copas, {d.get('warStars', 0)}⭐ guerra):\n"
+        f"- ClashSpot: {link_spot}\n"
         f"- Héroes: {' | '.join(heroes) if heroes else 'Ninguno'}{st_linea}\n"
         f"- Tropas/Asedios/Mascotas: {', '.join(tropas)}\n"
         f"- Hechizos: {', '.join(hechizos)}"
@@ -1169,6 +1111,23 @@ def cmd_cosmo(texto_original, chat_id="default"):
                     bloques.append(perfil)
                     jugadores_cargados.add(mtag)
 
+    # 3b. Si piden ClashSpot / historial / mazos de una posición rival específica, cargar su perfil con enlace
+    if any(p in q_norm for p in ("clashspot", "spot", "mazo", "mazos", "ejercito", "ejercitos", "historial", "batallas")):
+        g_spot = _obtener_guerra_preparacion() or obtener_datos_guerra()
+        if g_spot and g_spot.get("state") != "notInWar":
+            rv_spot = g_spot.get("opponent", {}).get("members", [])
+            pos_m = re.search(r"(?:#|numero\s+|puesto\s+|top\s+|al\s+|el\s+)(\d{1,2})\b", q_norm if "#" not in pregunta else pregunta.lower())
+            if pos_m and rv_spot:
+                pos_b = int(pos_m.group(1))
+                rv_m = next((m for m in rv_spot if m.get("mapPosition") == pos_b), None)
+                if rv_m:
+                    mtag = rv_m.get("tag", "").replace("#", "").upper()
+                    if mtag and mtag not in jugadores_cargados:
+                        perfil = _perfil_vivo(mtag)
+                        if perfil:
+                            bloques.append(perfil)
+                            jugadores_cargados.add(mtag)
+
     # 4. Ranking de tropas / héroes / hechizos / asedios específicos
     unidades = _detectar_unidades_en_pregunta(pregunta)
     if not unidades and es_seguimiento:
@@ -1261,6 +1220,7 @@ def cmd_cosmo(texto_original, chat_id="default"):
         "- Comandos: !time / !tiempo, !guerra, !cwl, !resultados, !ataques, !podio, !limpieza, !rival, !historial, !tropas y !cosmo (y '!cosmo olvidar' para reiniciar memoria).\n"
         "- SÍ puedes consultar en vivo a Luni, al clan enemigo actual, al rival de cualquier día sorteado de la CWL (incluido el día siguiente en preparación), a los 8 clanes de la CWL y a CUALQUIER clan o jugador externo si te dan su #TAG.\n"
         "- SÍ tienes acceso al bloque ANÁLISIS TÁCTICO REAL DE TROPAS cuando aparece abajo: úsalo para responder qué tropas tienen más subidas (con sus niveles exactos Nv.X/Y), estimar si atacan más por aire o tierra y recomendar rellenos de castillo defensivo. Nunca digas que no tienes acceso a esos niveles si el bloque está presente.\n"
+        "- Cuando aparezca 'ClashSpot:' en un perfil o te pidan ver el historial/mazos en ClashSpot, entrega ese enlace directo para que lo abran en el navegador.\n"
         "DATOS DE SUPERCELL: Todo lo del bloque DATOS EN VIVO DE SUPERCELL son datos reales y públicos del juego. "
         "Úsalos exactamente como vienen (sin inventar números ni jugadores) y usa nombres oficiales en español "
         "(Rey Bárbaro, Reina Arquera, Gran Centinela, Campeona Real, Príncipe Esbirro, Duque Dragón)."
@@ -1423,6 +1383,20 @@ def calcular_tiempo(fecha_coc):
 
 def formatear_porcentaje(valor):
     return f"{valor:.1f}%" if valor % 1 != 0 else f"{int(valor)}%"
+
+def formatear_marcador_estrellas(mi_clan, rival):
+    nombre_luni = mi_clan.get("name", "Luni")
+    nombre_rival = rival.get("name", "Rival")
+    e_luni = mi_clan.get("stars", 0)
+    e_rival = rival.get("stars", 0)
+    diff = e_luni - e_rival
+    if diff > 0:
+        diff_txt = f"+{diff} ⭐ a favor"
+    elif diff < 0:
+        diff_txt = f"{diff} ⭐ en contra"
+    else:
+        diff_txt = "Empate"
+    return f"📊 {nombre_luni} {e_luni} ⭐ vs {e_rival} ⭐ {nombre_rival} (*{diff_txt}*)"
 
 def evaluar_resultado_guerra(mi_clan, rival):
     e_luni, e_rival = mi_clan.get("stars", 0), rival.get("stars", 0)
@@ -1901,13 +1875,15 @@ def enviar_autonomo(mensaje):
 # ==========================================
 
 def _procesar_eventos_en_guerra(guerra, guerras_cwl=None):
-    global ATAQUES_REGISTRADOS, RECORDATORIO_5H_ENVIADO, PODIO_1H_ENVIADO, PERFECTA_ANUNCIADA
+    global ATAQUES_REGISTRADOS, ATAQUES_RIVALES_REGISTRADOS
+    global RECORDATORIO_5H_ENVIADO, PODIO_1H_ENVIADO, PERFECTA_ANUNCIADA
 
     mi_clan, rival = guerra.get("clan", {}), guerra.get("opponent", {})
     nombre_clan = mi_clan.get("name", "Luni")
     es_cwl = guerra.get("isCWL", False)
+    marcador_str = formatear_marcador_estrellas(mi_clan, rival)
 
-    # 1. Detectar nuevos ataques y comentar con Groq
+    # 1a. Detectar nuevos ataques de nuestro clan (sin comentarios IA)
     for m in mi_clan.get("members", []):
         tag = m.get("tag")
         ataques = m.get("attacks", [])
@@ -1925,19 +1901,45 @@ def _procesar_eventos_en_guerra(guerra, guerras_cwl=None):
                 dest = nuevo_atk.get('destructionPercentage', 0)
                 dest_str = formatear_porcentaje(dest)
 
-                comentario = generar_comentario_ataque(m, defensor, estrellas, dest, duracion)
-
                 msg_atk = (
                     f"⚔️ *NUEVO ATAQUE*\n\n"
                     f"👤 {m.get('mapPosition', '?')}. {m.get('name', '?')}\n"
                     f"🎯 {defensor.get('mapPosition', '?')}. {defensor.get('name', 'Desconocido')} • {stars_str} • {dest_str}\n"
-                    f"⏱️ {mins}m {segs}s"
+                    f"⏱️ {mins}m {segs}s\n\n"
+                    f"{marcador_str}"
                 )
-                if comentario:
-                    msg_atk += f"\n\n💬 _{comentario}_"
                 enviar_autonomo(msg_atk)
 
         ATAQUES_REGISTRADOS[tag] = act_len
+
+    # 1b. Detectar nuevos ataques del clan enemigo contra nosotros
+    for r in rival.get("members", []):
+        tag = r.get("tag")
+        ataques = r.get("attacks", [])
+        act_len = len(ataques)
+        ant_len = ATAQUES_RIVALES_REGISTRADOS.get(tag, -1)
+
+        if ant_len != -1 and act_len > ant_len:
+            for nuevo_atk in ataques[ant_len:]:
+                defensor = next((m for m in mi_clan.get("members", []) if m.get("tag") == nuevo_atk.get("defenderTag")), {})
+                duracion = int(nuevo_atk.get("duration", 0))
+                mins, segs = divmod(duracion, 60)
+
+                estrellas = nuevo_atk.get('stars', 0)
+                stars_str = "⭐" * estrellas if estrellas > 0 else "0 ⭐"
+                dest = nuevo_atk.get('destructionPercentage', 0)
+                dest_str = formatear_porcentaje(dest)
+
+                msg_def = (
+                    f"🛡️ *NOS ATACARON*\n\n"
+                    f"⚔️ {r.get('mapPosition', '?')}. {r.get('name', '?')} ({rival.get('name', 'Rival')})\n"
+                    f"🏰 {defensor.get('mapPosition', '?')}. {defensor.get('name', 'Desconocido')} • {stars_str} • {dest_str}\n"
+                    f"⏱️ {mins}m {segs}s\n\n"
+                    f"{marcador_str}"
+                )
+                enviar_autonomo(msg_def)
+
+        ATAQUES_RIVALES_REGISTRADOS[tag] = act_len
 
     # 2. Guerra perfecta
     max_estrellas = guerra.get("teamSize", 0) * 3
@@ -1973,7 +1975,8 @@ def _procesar_eventos_en_guerra(guerra, guerras_cwl=None):
 
 def verificar_cambios_guerra():
     global BOT_INICIALIZADO, GUERRA_ACTIVA_KEY, ESTADO_NORMAL_ANTERIOR, ULTIMA_GUERRA_NORMAL
-    global ATAQUES_REGISTRADOS, RECORDATORIO_5H_ENVIADO, PODIO_1H_ENVIADO, PERFECTA_ANUNCIADA
+    global ATAQUES_REGISTRADOS, ATAQUES_RIVALES_REGISTRADOS
+    global RECORDATORIO_5H_ENVIADO, PODIO_1H_ENVIADO, PERFECTA_ANUNCIADA
     global RESUMEN_SEMANA_CWL_ENVIADO
 
     guerra_normal = obtener_guerra_normal()
@@ -1993,6 +1996,8 @@ def verificar_cambios_guerra():
             if estado_actual == "inWar":
                 for m in mi_clan.get("members", []):
                     ATAQUES_REGISTRADOS[m.get("tag")] = len(m.get("attacks", []))
+                for r in rival.get("members", []):
+                    ATAQUES_RIVALES_REGISTRADOS[r.get("tag")] = len(r.get("attacks", []))
             elif estado_actual == "warEnded":
                 GUERRAS_FIN_ANUNCIADAS.add(war_key)
             BOT_INICIALIZADO = True
@@ -2003,6 +2008,7 @@ def verificar_cambios_guerra():
             enviar_autonomo(f"🔎 *¡NUEVA GUERRA ENCONTRADA!*\nLuni ha entrado en fase de preparación contra {rival.get('name', 'Rival')}.")
             enviar_autonomo(generar_rival(guerra_normal))
             ATAQUES_REGISTRADOS.clear()
+            ATAQUES_RIVALES_REGISTRADOS.clear()
             RECORDATORIO_5H_ENVIADO = False
             PODIO_1H_ENVIADO = False
             PERFECTA_ANUNCIADA = False
@@ -2015,6 +2021,7 @@ def verificar_cambios_guerra():
                 PODIO_1H_ENVIADO = False
                 PERFECTA_ANUNCIADA = False
                 ATAQUES_REGISTRADOS = {m.get("tag"): 0 for m in mi_clan.get("members", [])}
+                ATAQUES_RIVALES_REGISTRADOS = {r.get("tag"): 0 for r in rival.get("members", [])}
 
                 if war_key not in INICIOS_ANUNCIADOS:
                     INICIOS_ANUNCIADOS.add(war_key)
@@ -2033,6 +2040,7 @@ def verificar_cambios_guerra():
             enviar_autonomo(generar_podio(mi_clan, titulo="🏆 *TOP 5 FINAL DE GUERRA — {clan}* 🏆"))
             enviar_autonomo(generar_historial())
             ATAQUES_REGISTRADOS.clear()
+            ATAQUES_RIVALES_REGISTRADOS.clear()
 
         ESTADO_NORMAL_ANTERIOR = estado_actual
         return
@@ -2049,6 +2057,7 @@ def verificar_cambios_guerra():
         ESTADO_NORMAL_ANTERIOR = "notInWar"
         ULTIMA_GUERRA_NORMAL = None
         ATAQUES_REGISTRADOS.clear()
+        ATAQUES_RIVALES_REGISTRADOS.clear()
 
     # ==========================================
     # MODO B: LIGA DE GUERRAS (CWL)
@@ -2073,6 +2082,8 @@ def verificar_cambios_guerra():
                 PREPARACIONES_ANUNCIADAS.add(wt)
                 for m in g.get("clan", {}).get("members", []):
                     ATAQUES_REGISTRADOS[m.get("tag")] = len(m.get("attacks", []))
+                for r in g.get("opponent", {}).get("members", []):
+                    ATAQUES_RIVALES_REGISTRADOS[r.get("tag")] = len(r.get("attacks", []))
             elif st == "preparation":
                 PREPARACIONES_ANUNCIADAS.add(wt)
 
@@ -2138,6 +2149,7 @@ def verificar_cambios_guerra():
             PODIO_1H_ENVIADO = False
             PERFECTA_ANUNCIADA = False
             ATAQUES_REGISTRADOS = {m.get("tag"): 0 for m in mc.get("members", [])}
+            ATAQUES_RIVALES_REGISTRADOS = {r.get("tag"): 0 for r in rv.get("members", [])}
 
             if wt not in INICIOS_ANUNCIADOS:
                 INICIOS_ANUNCIADOS.add(wt)
