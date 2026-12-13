@@ -17,7 +17,8 @@ TAG_CLAN = os.getenv("TAG_CLAN", "2R2PJUJ9C").replace("#", "")
 ID_INSTANCE = os.getenv("ID_INSTANCE")
 API_TOKEN = os.getenv("API_TOKEN")
 GREEN_API_URL = os.getenv("GREEN_API_URL", "https://7107.api.greenapi.com/waInstance")
-CHAT_ID_GRUPO = os.getenv("CHAT_ID_GRUPO", "") # Se usa para los mensajes autónomos
+CHAT_ID_GRUPO = os.getenv("CHAT_ID_GRUPO", "")  # Se usa para los mensajes autónomos
+ADMIN_WHATSAPP = os.getenv("ADMIN_WHATSAPP", "").strip()  # Ej: 56912345678@c.us
 
 # IA Groq (solo para !cosmo)
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip().strip('"').strip("'")
@@ -104,6 +105,9 @@ class ServidorFalso(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"Cosmo (Bot de Luni) esta vivo y operando!")
 
+    def log_message(self, format, *args):
+        return  # Evita llenar los logs de Render con peticiones de ping
+
 def mantener_vivo():
     puerto = int(os.environ.get("PORT", 10000))
     httpd = HTTPServer(('0.0.0.0', puerto), ServidorFalso)
@@ -111,7 +115,7 @@ def mantener_vivo():
     httpd.serve_forever()
 
 # ==========================================
-# 🧠 MEMORIA DEL VIGILANTE Y CACHÉ CWL
+# 🧠 MEMORIA DEL VIGILANTE Y CACHÉ CWL / API
 # ==========================================
 BOT_INICIALIZADO = False
 GUERRA_ACTIVA_KEY = None
@@ -121,6 +125,8 @@ ULTIMA_GUERRA_NORMAL = None
 ATAQUES_REGISTRADOS = {}
 ATAQUES_RIVALES_REGISTRADOS = {}
 RECORDATORIO_5H_ENVIADO = False
+RECORDATORIO_3H_ENVIADO = False
+RECORDATORIO_1H_ENVIADO = False
 PODIO_1H_ENVIADO = False
 PERFECTA_ANUNCIADA = False
 
@@ -135,6 +141,16 @@ CWL_GUERRAS_TERMINADAS_CACHE = {}
 
 ULTIMA_REVISION = 0
 INTERVALO_REVISION = 5 * 60  # Revisa cada 5 minutos
+VIGILANTE_LOCK = threading.Lock()
+
+# Caché global de 5 minutos para no hacer spam a la API de Supercell
+COC_ENDPOINT_CACHE = {}      # endpoint -> (ts, response)
+COC_CACHE_TTL = 5 * 60       # 5 minutos
+COC_CACHE_LOCK = threading.Lock()
+
+# Caché de participantes del grupo para menciones (@todos / @all)
+GRUPO_PARTICIPANTES_CACHE = {}  # chat_id -> (ts, [ids])
+GRUPO_CACHE_TTL = 15 * 60       # 15 minutos
 
 # ==========================================
 # 🤖 CONEXIÓN DIRECTA A GROQ (!cosmo)
@@ -191,7 +207,7 @@ def llamar_groq(prompt, system_instruction=None, max_tokens=1024, temperature=0.
                 detalle = ""
                 try:
                     detalle = res.json().get("error", {}).get("message", "")[:120]
-                except:
+                except Exception:
                     detalle = res.text[:120]
                 ultimo_error = f"HTTP {res.status_code}: {detalle}"
                 print(f"⚠️ Error Groq ({modelo}): {ultimo_error}")
@@ -468,12 +484,10 @@ def _consultar_clashking_battlelog(tag_sin_hash):
 
 def _extraer_tags_coc(texto):
     tags = []
-    # Etiquetas explícitas con # de al menos 4 caracteres (evita posiciones de guerra como #1, #15)
     for m in re.finditer(r"#([A-Za-z0-9]{4,12})", texto or ""):
         t = m.group(1).upper()
         if t not in tags:
             tags.append(t)
-    # Etiquetas sin # precedidas de "id", "tag", "clan" o "codigo" que incluyan al menos un dígito
     for m in re.finditer(r"(?:\b(?:id|tag|clan|codigo)\s+)([A-Za-z0-9]{5,12})\b", texto or "", flags=re.IGNORECASE):
         t = m.group(1).upper()
         if any(c.isdigit() for c in t) and t not in tags:
@@ -1005,7 +1019,7 @@ def cmd_cosmo(texto_original, chat_id="default"):
     elif err_coc:
         bloques.append(f"AVISO API SUPERCELL: No se pudo leer Luni ({err_coc}). Si es 403, falta actualizar !token.")
 
-    # 2. Determinar clan objetivo (por #TAG, día CWL específico, mañana/preparación, clan de CWL, rival actual o Luni)
+    # 2. Determinar clan objetivo
     clan_objetivo_data = clan_luni
     clan_objetivo_tag = TAG_CLAN
     clan_objetivo_nombre = clan_luni.get("name", "Luni") if clan_luni else "Luni"
@@ -1036,7 +1050,6 @@ def cmd_cosmo(texto_original, chat_id="default"):
             else:
                 bloques.append(f"AVISO CONSULTA #{tag}: No se encontró clan ni jugador con esa etiqueta ({err_ext}).")
 
-    # Detectar referencia temporal en la pregunta actual (prioridad sobre el turno anterior)
     pide_hoy = any(f in q_norm for f in ("hoy", "dia actual", "actual", "ahora", "en curso", "esta guerra", "este dia"))
     m_dia = re.search(r"\b(?:dia|jornada|ronda)\s+(\d)\b", q_norm)
     dia_especifico = int(m_dia.group(1)) if m_dia else None
@@ -1083,7 +1096,6 @@ def cmd_cosmo(texto_original, chat_id="default"):
             cache_suffix_scouting = ""
         return rv_alineados
 
-    # 2a. Si pidió un día específico de la CWL (ej. "día 4")
     if clan_objetivo_tag == TAG_CLAN and dia_especifico:
         g_dia = _obtener_guerra_cwl_por_dia(dia_especifico)
         if g_dia:
@@ -1096,7 +1108,6 @@ def cmd_cosmo(texto_original, chat_id="default"):
         else:
             bloques.append(f"AVISO DÍA {dia_especifico}: Ese día de la CWL todavía no está sorteado/disponible en la API de Supercell.")
 
-    # 2b. Si pidió el día siguiente / preparación
     if clan_objetivo_tag == TAG_CLAN and pide_manana:
         g_prep = _obtener_guerra_preparacion()
         if g_prep:
@@ -1106,7 +1117,6 @@ def cmd_cosmo(texto_original, chat_id="default"):
         else:
             bloques.append("AVISO PREPARACIÓN: Actualmente no hay ninguna guerra ni jornada siguiente de CWL en fase de preparación.")
 
-    # 2c. Verificar si nombró algún clan específico del grupo CWL
     if clan_objetivo_tag == TAG_CLAN:
         grupo_cwl = _obtener_grupo_cwl_cached()
         if grupo_cwl and grupo_cwl.get("clans"):
@@ -1126,7 +1136,6 @@ def cmd_cosmo(texto_original, chat_id="default"):
                         cache_suffix_scouting = "_CWL"
                     break
 
-    # 2d. Si mencionó "enemigo/rival" (o "hoy/día actual" hablando del rival), apuntar al rival actual
     if clan_objetivo_tag == TAG_CLAN and menciona_rival:
         g_act = obtener_datos_guerra()
         if g_act.get("state") != "notInWar":
@@ -1144,7 +1153,6 @@ def cmd_cosmo(texto_original, chat_id="default"):
                     if perfil_rv:
                         bloques.append(f"(POSICIÓN #{pos_buscada} DEL CLAN ENEMIGO)\n{perfil_rv}")
 
-    # 3. Buscar perfiles de jugadores mencionados por nombre (en el clan objetivo y en Luni)
     jugadores_cargados = set()
     for fuente_clan in [clan_objetivo_data, clan_luni]:
         if not fuente_clan:
@@ -1158,7 +1166,6 @@ def cmd_cosmo(texto_original, chat_id="default"):
                     bloques.append(perfil)
                     jugadores_cargados.add(mtag)
 
-    # 3b. Si piden historial / battlelog de ClashKing para una posición rival específica
     if pide_battlelog:
         g_spot = _obtener_guerra_preparacion() or obtener_datos_guerra()
         if g_spot and g_spot.get("state") != "notInWar":
@@ -1175,7 +1182,6 @@ def cmd_cosmo(texto_original, chat_id="default"):
                             bloques.append(perfil)
                             jugadores_cargados.add(mtag)
 
-    # 4. Ranking de tropas / héroes / hechizos / asedios específicos
     unidades = _detectar_unidades_en_pregunta(pregunta)
     if not unidades and es_seguimiento:
         unidades = _detectar_unidades_en_pregunta(ultimo_user_msg)
@@ -1198,7 +1204,6 @@ def cmd_cosmo(texto_original, chat_id="default"):
         if rank_h:
             bloques.append(rank_h)
 
-    # 5. Análisis táctico general de tropas/supertropas (para niveles altos, deducir ataques y recomendar castillos)
     pistas_tacticas = (
         "castillo", "castillos", "rellen", "defensa", "defensas", "con que atac", "como atac",
         "suelen atac", "van a atac", "estrategia", "estilo", "consejo", "recomend", "deduc",
@@ -1234,7 +1239,6 @@ def cmd_cosmo(texto_original, chat_id="default"):
             if analisis_tac:
                 bloques.append(analisis_tac)
 
-    # 6. Contexto de guerra / CWL / grupo CWL si aplica
     palabras_batalla = (
         "guerra", "cwl", "liga", "rival", "rivales", "enemigo", "enemigos", "ataque", "ataques", "atacar", "atacado",
         "falta", "faltan", "pendiente", "marcador", "estrella", "estrellas", "tiempo", "time",
@@ -1264,7 +1268,7 @@ def cmd_cosmo(texto_original, chat_id="default"):
         "Usa esta información con naturalidad SOLO si preguntan por roles o liderazgo; nunca repitas títulos de forma forzada ni hagas halagos vacíos.\n"
         "- Formato WhatsApp: usa *negritas* con un solo asterisco (nunca **doble** ni ##) y usa '• ' para listas (nunca '* ').\n"
         "TUS CAPACIDADES REALES (reconócelas siempre como tuyas):\n"
-        "- Comandos: !time / !tiempo, !guerra, !cwl, !resultados, !ataques, !podio, !limpieza, !rival, !historial, !tropas y !cosmo (y '!cosmo olvidar' para reiniciar memoria).\n"
+        "- Comandos: !time / !tiempo, !guerra, !cwl, !resultados, !ataques, !podio, !limpieza, !rival, !historial, !tropas, !todos y !cosmo (y '!cosmo olvidar' para reiniciar memoria).\n"
         "- SÍ puedes consultar en vivo a Luni, al clan enemigo actual, al rival de cualquier día sorteado de la CWL (incluido el día siguiente en preparación), a los 8 clanes de la CWL y a CUALQUIER clan o jugador externo si te dan su #TAG.\n"
         "- SÍ tienes acceso al bloque ANÁLISIS TÁCTICO REAL DE TROPAS cuando aparece abajo: úsalo para responder qué tropas tienen más subidas (con sus niveles exactos Nv.X/Y), estimar si atacan más por aire o tierra y recomendar rellenos de castillo defensivo. Nunca digas que no tienes acceso a esos niveles si el bloque está presente.\n"
         "- Cuando aparezca 'ClashKing battlelog' en un perfil, resume esos registros directamente en texto en tu respuesta.\n"
@@ -1290,15 +1294,29 @@ def cmd_cosmo(texto_original, chat_id="default"):
     return f"🔭 No pude conectar con Groq ({error})."
 
 # ==========================================
-# 🛠️ FUNCIONES DE SUPERCELL
+# 🛠️ FUNCIONES DE SUPERCELL (CON CACHÉ DE 5 MIN)
 # ==========================================
 
-def consultar_api_coc(endpoint):
+def consultar_api_coc(endpoint, forzar=False):
+    ahora = time.time()
+    if not forzar:
+        with COC_CACHE_LOCK:
+            cached = COC_ENDPOINT_CACHE.get(endpoint)
+            if cached and (ahora - cached[0]) < COC_CACHE_TTL:
+                return cached[1]
+
     url = f"https://api.clashofclans.com/v1/{endpoint}"
     try:
         res = requests.get(url, headers=HEADERS, timeout=15)
+        _ = res.content  # Asegura lectura completa antes de guardar en caché
+        if res.status_code == 200:
+            with COC_CACHE_LOCK:
+                if len(COC_ENDPOINT_CACHE) >= 200 and endpoint not in COC_ENDPOINT_CACHE:
+                    mas_viejo = min(COC_ENDPOINT_CACHE, key=lambda k: COC_ENDPOINT_CACHE[k][0])
+                    COC_ENDPOINT_CACHE.pop(mas_viejo, None)
+                COC_ENDPOINT_CACHE[endpoint] = (ahora, res)
         return res
-    except:
+    except Exception:
         return None
 
 def normalizar_guerra(guerra, mi_clan_tag):
@@ -1416,7 +1434,7 @@ def obtener_segundos_restantes(fecha_coc):
     try:
         fecha_obj = datetime.strptime(fecha_coc, "%Y%m%dT%H%M%S.%fZ").replace(tzinfo=timezone.utc)
         return (fecha_obj - datetime.now(timezone.utc)).total_seconds()
-    except:
+    except Exception:
         return None
 
 def calcular_tiempo(fecha_coc):
@@ -1598,7 +1616,7 @@ def generar_analisis_th(mi_clan, rival):
 def generar_limpieza(guerra):
     rivales = sorted(guerra.get("opponent", {}).get("members", []), key=lambda x: x.get("mapPosition", 999))
     lineas = []
-    
+
     for r in rivales:
         mejor_ataque = r.get("bestOpponentAttack")
         if not mejor_ataque:
@@ -1608,10 +1626,10 @@ def generar_limpieza(guerra):
             if estrellas < 3:
                 dest_str = formatear_porcentaje(mejor_ataque.get('destructionPercentage', 0))
                 lineas.append(f"🎯 #{r.get('mapPosition')} TH{r.get('townhallLevel', '?')} — {estrellas}⭐ ({dest_str})")
-    
+
     if not lineas:
         return "✨ *OPERACIÓN LIMPIEZA* ✨\n\n¡No queda nada por limpiar! Todas las aldeas enemigas han sido destruidas al 100%. 🌟"
-        
+
     msg = "🧹 *OPERACIÓN LIMPIEZA* 🧹\n"
     msg += "Aldeas enemigas que aún se pueden mejorar/cerrar:\n\n"
     msg += "\n".join(lineas)
@@ -1621,38 +1639,38 @@ def generar_rival(guerra):
     rival = guerra.get("opponent", {})
     tag = rival.get("tag", "").replace("#", "")
     res = consultar_api_coc(f"clans/%23{tag}")
-    
+
     dia_txt = f" (DÍA {guerra.get('diaCWL')})" if guerra.get("isCWL") and guerra.get("diaCWL") else ""
     msg = f"🕵️‍♂️ *RADIOGRAFÍA DEL RIVAL{dia_txt}: {rival.get('name', 'Rival')}* 🕵️‍♂️\n\n"
     if res and res.status_code == 200:
         datos = res.json()
         publico = datos.get("isWarLogPublic", False)
         liga = datos.get("warLeague", {}).get("name", "Sin liga")
-        
+
         msg += f"📈 Nivel del Clan: {datos.get('clanLevel', '?')}\n"
         msg += f"🔥 Racha de victorias: {datos.get('warWinStreak', 0)} al hilo\n"
         msg += f"🏆 Liga CWL: {liga}\n\n"
-        
+
         if publico:
             msg += f"📊 Victorias: {datos.get('warWins', 0)} | Derrotas: {datos.get('warLosses', 0)} | Empates: {datos.get('warTies', 0)}\n"
         else:
             msg += f"📊 Victorias: {datos.get('warWins', 0)} | (Historial de derrotas Oculto)\n"
     else:
         msg += "⚠️ No se pudo obtener la información detallada del clan rival."
-        
+
     return msg
 
 def generar_historial():
     res_perfil = consultar_api_coc(f"clans/%23{TAG_CLAN}")
     res_log = consultar_api_coc(f"clans/%23{TAG_CLAN}/warlog")
-    
+
     msg = "📈 *RENDIMIENTO DE LUNI* 📈\n\n"
-    
+
     if res_perfil and res_perfil.status_code == 200:
         datos_p = res_perfil.json()
         msg += f"🔥 Racha actual: {datos_p.get('warWinStreak', 0)} victorias\n"
         msg += f"⭐ Total de victorias históricas: {datos_p.get('warWins', 0)}\n\n"
-        
+
     if res_log and res_log.status_code == 200:
         datos_l = res_log.json().get("items", [])
         if datos_l:
@@ -1664,11 +1682,11 @@ def generar_historial():
                 elif res == "lose": historial.append("❌")
                 elif res == "tie": historial.append("🤝")
                 else: historial.append("➖")
-            
+
             msg += " ".join(historial) + "\n"
     else:
         msg += "⚠️ El registro de guerras está inaccesible en este momento."
-        
+
     return msg
 
 def generar_record_cwl_linea(guerras_cwl):
@@ -1737,7 +1755,7 @@ def generar_resultados_finales(mi_clan, rival, guerra, terminada=False):
     d_luni, d_rival = mi_clan.get('destructionPercentage', 0), rival.get('destructionPercentage', 0)
     nombre_luni = mi_clan.get('name', 'Luni')
     nombre_rival = rival.get('name', 'Rival')
-    
+
     d_luni_str = f"{d_luni:.2f}%" if d_luni % 1 != 0 else f"{int(d_luni)}%"
     d_rival_str = f"{d_rival:.2f}%" if d_rival % 1 != 0 else f"{int(d_rival)}%"
 
@@ -1750,7 +1768,7 @@ def generar_resultados_finales(mi_clan, rival, guerra, terminada=False):
     msg = f"{titulo}\n\n"
     msg += f"🏰 {nombre_luni} — {e_luni} ⭐ • {d_luni_str}\n"
     msg += f"⚔ {nombre_rival} — {e_rival} ⭐ • {d_rival_str}\n\n"
-    
+
     if es_final:
         _, banner = evaluar_resultado_guerra(mi_clan, rival)
         msg += f"🏆 *{banner}*\n\n"
@@ -1764,8 +1782,9 @@ def generar_resultados_finales(mi_clan, rival, guerra, terminada=False):
     ataques_registrados = False
     for m in membros:
         ataques_hechos = m.get("attacks", [])
-        if not ataques_hechos: continue
-        
+        if not ataques_hechos:
+            continue
+
         ataques_registrados = True
         msg += f"👤 {m.get('mapPosition')}. {m.get('name')}\n"
         for atk in ataques_hechos:
@@ -1776,20 +1795,21 @@ def generar_resultados_finales(mi_clan, rival, guerra, terminada=False):
             msg += f"🎯 {def_pos}. • {stars_str} • {dest_str}\n"
         msg += "\n"
 
-    if not ataques_registrados: msg += "Aún no hay ataques registrados en esta batalla."
+    if not ataques_registrados:
+        msg += "Aún no hay ataques registrados en esta batalla."
     return msg.strip()
 
 def generar_podio(mi_clan, titulo="🏆 *TOP 5 MVP - {clan}* 🏆"):
     membros = mi_clan.get("members", [])
     nombre_clan = mi_clan.get("name", "Luni")
     atacantes = []
-    
+
     for m in membros:
         ataques = m.get("attacks", [])
         if ataques:
             estrellas = sum(atk.get("stars", 0) for atk in ataques)
             destruccion = sum(atk.get("destructionPercentage", 0) for atk in ataques)
-            duracion = sum(atk.get("duration", 0) for atk in ataques) 
+            duracion = sum(atk.get("duration", 0) for atk in ataques)
             atacantes.append({
                 "nombre": m.get("name"),
                 "estrellas": estrellas,
@@ -1797,14 +1817,15 @@ def generar_podio(mi_clan, titulo="🏆 *TOP 5 MVP - {clan}* 🏆"):
                 "duracion": duracion,
                 "ataques": len(ataques)
             })
-            
-    if not atacantes: return "🌙 Aún no hay ataques registrados para armar el podio."
-        
+
+    if not atacantes:
+        return "🌙 Aún no hay ataques registrados para armar el podio."
+
     atacantes_ordenados = sorted(atacantes, key=lambda x: (x["estrellas"], x["destruccion"], -x["duracion"]), reverse=True)
     top5 = atacantes_ordenados[:5]
-    
+
     msg = titulo.format(clan=nombre_clan.upper()) + "\n━━━━━━━━━━━━━━━━━\n\n"
-    
+
     for i, atk in enumerate(top5):
         medalla = ["🥇", "🥈", "🥉", "🏅", "🏅"][i] if i < 5 else "🏅"
         dest_total_str = formatear_porcentaje(atk['destruccion'])
@@ -1878,44 +1899,100 @@ def generar_podio_cwl_acumulado(guerras_cwl, titulo=None):
 
     return msg.strip()
 
-def generar_mensaje_pendientes(guerra, es_automatico=True):
+def generar_mensaje_pendientes(guerra, horas_restantes=None):
     mi_clan, rival = guerra.get("clan", {}), guerra.get("opponent", {})
-    titulo = "⏰ *¡ATENCIÓN! ÚLTIMAS 5 HORAS* ⏰" if es_automatico else "📋 *REPORTE DE ATAQUES PENDIENTES* 📋"
-    
+
+    if horas_restantes == 5:
+        titulo = "⏰ *¡ATENCIÓN! ÚLTIMAS 5 HORAS* ⏰"
+    elif horas_restantes == 3:
+        titulo = "⏰ *¡ATENCIÓN! ÚLTIMAS 3 HORAS* ⏰"
+    elif horas_restantes == 1:
+        titulo = "⏳ *¡ATENCIÓN! ÚLTIMA HORA* ⏳"
+    else:
+        titulo = "📋 *REPORTE DE ATAQUES PENDIENTES* 📋"
+
     es_cwl = guerra.get("isCWL", False)
     ataques_permitidos = 1 if es_cwl else guerra.get("attacksPerMember", 2)
     tipo_guerra = f"Liga de Guerras — Día {guerra.get('diaCWL', '?')}" if es_cwl else "Guerra de Clanes"
-    
+
     msg = f"{titulo}\n\n🏆 Pendientes\n🏟️ {tipo_guerra}\n"
     msg += f"⭐ Equipo: {mi_clan.get('stars', 0)} | Rival: {rival.get('stars', 0)}\n"
     msg += f"⏰ Tiempo: {calcular_tiempo(guerra.get('endTime'))}\n\n⚔️ Faltan por atacar:\n\n"
-    
+
     membros = sorted(mi_clan.get("members", []), key=lambda x: x.get("mapPosition", 999))
     todos_atacaron = True
-    
+
     for m in membros:
         faltan = ataques_permitidos - len(m.get("attacks", []))
         if faltan > 0:
             todos_atacaron = False
             emoji = "🌕" if faltan == 2 or ataques_permitidos == 1 else "🌗"
             msg += f"#{m.get('mapPosition')} {m.get('name')} | {faltan}{emoji}\n"
-            
-    if todos_atacaron: msg += "¡Todo el clan ha hecho sus ataques! 🎉\n"
+
+    if todos_atacaron:
+        msg += "¡Todo el clan ha hecho sus ataques! 🎉\n"
+    elif horas_restantes is not None:
+        msg += "\n📢 @todos"
+
     return msg.strip()
 
 # ==========================================
-# 📱 FUNCIONES DE WHATSAPP
+# 📱 FUNCIONES DE WHATSAPP Y MENCIONES (@todos)
 # ==========================================
 
-def enviar_whatsapp(chat_id, mensaje):
+def obtener_participantes_grupo(chat_id):
+    if not chat_id or not str(chat_id).endswith("@g.us"):
+        return []
+    ahora = time.time()
+    cached = GRUPO_PARTICIPANTES_CACHE.get(chat_id)
+    if cached and (ahora - cached[0]) < GRUPO_CACHE_TTL:
+        return cached[1]
+
+    url = f"{GREEN_API_URL}{ID_INSTANCE}/getGroupData/{API_TOKEN}"
+    try:
+        res = requests.post(url, json={"groupId": chat_id}, timeout=15)
+        if res.status_code == 200:
+            data = res.json()
+            participantes = [
+                p.get("id") for p in data.get("participants", [])
+                if p.get("id") and str(p.get("id")).endswith("@c.us")
+            ]
+            if participantes:
+                GRUPO_PARTICIPANTES_CACHE[chat_id] = (ahora, participantes)
+                return participantes
+    except Exception as e:
+        print(f"⚠️ Error obteniendo participantes del grupo: {e}")
+
+    return cached[1] if cached else []
+
+def enviar_whatsapp(chat_id, mensaje, mencionar_todos=False):
+    if not chat_id or not mensaje:
+        return
     url = f"{GREEN_API_URL}{ID_INSTANCE}/sendMessage/{API_TOKEN}"
-    requests.post(url, json={"chatId": chat_id, "message": mensaje})
+    payload = {"chatId": chat_id, "message": mensaje}
+    if mencionar_todos and str(chat_id).endswith("@g.us"):
+        menciones = obtener_participantes_grupo(chat_id)
+        if menciones:
+            payload["mentions"] = menciones
+    try:
+        requests.post(url, json=payload, timeout=15)
+    except requests.RequestException as e:
+        print(f"⚠️ Error enviando mensaje a WhatsApp: {e}")
 
 def borrar_notificacion(receipt_id):
-    requests.delete(f"{GREEN_API_URL}{ID_INSTANCE}/deleteNotification/{API_TOKEN}/{receipt_id}")
+    if not receipt_id:
+        return
+    try:
+        requests.delete(
+            f"{GREEN_API_URL}{ID_INSTANCE}/deleteNotification/{API_TOKEN}/{receipt_id}",
+            timeout=10
+        )
+    except requests.RequestException as e:
+        print(f"⚠️ Error borrando notificación {receipt_id}: {e}")
 
-def enviar_autonomo(mensaje):
-    if CHAT_ID_GRUPO: enviar_whatsapp(CHAT_ID_GRUPO, mensaje)
+def enviar_autonomo(mensaje, mencionar_todos=False):
+    if CHAT_ID_GRUPO:
+        enviar_whatsapp(CHAT_ID_GRUPO, mensaje, mencionar_todos=mencionar_todos)
 
 # ==========================================
 # 🤖 EL VIGILANTE (EVENTOS AUTÓNOMOS)
@@ -1923,14 +2000,15 @@ def enviar_autonomo(mensaje):
 
 def _procesar_eventos_en_guerra(guerra, guerras_cwl=None):
     global ATAQUES_REGISTRADOS, ATAQUES_RIVALES_REGISTRADOS
-    global RECORDATORIO_5H_ENVIADO, PODIO_1H_ENVIADO, PERFECTA_ANUNCIADA
+    global RECORDATORIO_5H_ENVIADO, RECORDATORIO_3H_ENVIADO, RECORDATORIO_1H_ENVIADO
+    global PODIO_1H_ENVIADO, PERFECTA_ANUNCIADA
 
     mi_clan, rival = guerra.get("clan", {}), guerra.get("opponent", {})
     nombre_clan = mi_clan.get("name", "Luni")
     es_cwl = guerra.get("isCWL", False)
     marcador_str = formatear_marcador_estrellas(mi_clan, rival)
 
-    # 1a. Detectar nuevos ataques de nuestro clan (sin comentarios IA)
+    # 1a. Detectar nuevos ataques de nuestro clan
     for m in mi_clan.get("members", []):
         tag = m.get("tag")
         ataques = m.get("attacks", [])
@@ -1998,14 +2076,28 @@ def _procesar_eventos_en_guerra(guerra, guerras_cwl=None):
     if restante is None or restante <= 0:
         return
 
-    # 3. Recordatorio 5 horas (Pendientes + Limpieza)
+    # 3a. Recordatorio 1/3: 5 horas antes (18000s) con mención @todos
     if restante <= 18000 and not RECORDATORIO_5H_ENVIADO:
         if mi_clan.get('stars', 0) < max_estrellas:
-            enviar_autonomo(generar_mensaje_pendientes(guerra, es_automatico=True))
+            enviar_autonomo(generar_mensaje_pendientes(guerra, horas_restantes=5), mencionar_todos=True)
             enviar_autonomo(generar_limpieza(guerra))
         RECORDATORIO_5H_ENVIADO = True
 
-    # 4. Alerta 1 hora antes de terminar (Marcador + Podio en vivo)
+    # 3b. Recordatorio 2/3: 3 horas antes (10800s) con mención @todos
+    if restante <= 10800 and not RECORDATORIO_3H_ENVIADO:
+        if mi_clan.get('stars', 0) < max_estrellas:
+            enviar_autonomo(generar_mensaje_pendientes(guerra, horas_restantes=3), mencionar_todos=True)
+            enviar_autonomo(generar_limpieza(guerra))
+        RECORDATORIO_3H_ENVIADO = True
+
+    # 3c. Recordatorio 3/3: 1 hora antes (3600s) con mención @todos
+    if restante <= 3600 and not RECORDATORIO_1H_ENVIADO:
+        if mi_clan.get('stars', 0) < max_estrellas:
+            enviar_autonomo(generar_mensaje_pendientes(guerra, horas_restantes=1), mencionar_todos=True)
+            enviar_autonomo(generar_limpieza(guerra))
+        RECORDATORIO_1H_ENVIADO = True
+
+    # 4. Alerta de cierre + Podio en vivo 1 hora antes de terminar
     if restante <= 3600 and not PODIO_1H_ENVIADO:
         e_luni, e_rival = mi_clan.get("stars", 0), rival.get("stars", 0)
         etiqueta = f"DÍA {guerra.get('diaCWL', '?')} DE LIGA" if es_cwl else "GUERRA"
@@ -2020,10 +2112,24 @@ def _procesar_eventos_en_guerra(guerra, guerras_cwl=None):
             enviar_autonomo(generar_podio(mi_clan, titulo="🏆 *PODIO PREVIO AL CIERRE — {clan}* 🏆"))
         PODIO_1H_ENVIADO = True
 
+def _sincronizar_flags_tiempo_inicial(guerra):
+    global RECORDATORIO_5H_ENVIADO, RECORDATORIO_3H_ENVIADO, RECORDATORIO_1H_ENVIADO, PODIO_1H_ENVIADO
+    restante = obtener_segundos_restantes(guerra.get("endTime"))
+    if restante is None:
+        return
+    if restante <= 18000:
+        RECORDATORIO_5H_ENVIADO = True
+    if restante <= 10800:
+        RECORDATORIO_3H_ENVIADO = True
+    if restante <= 3600:
+        RECORDATORIO_1H_ENVIADO = True
+        PODIO_1H_ENVIADO = True
+
 def verificar_cambios_guerra():
     global BOT_INICIALIZADO, GUERRA_ACTIVA_KEY, ESTADO_NORMAL_ANTERIOR, ULTIMA_GUERRA_NORMAL
     global ATAQUES_REGISTRADOS, ATAQUES_RIVALES_REGISTRADOS
-    global RECORDATORIO_5H_ENVIADO, PODIO_1H_ENVIADO, PERFECTA_ANUNCIADA
+    global RECORDATORIO_5H_ENVIADO, RECORDATORIO_3H_ENVIADO, RECORDATORIO_1H_ENVIADO
+    global PODIO_1H_ENVIADO, PERFECTA_ANUNCIADA
     global RESUMEN_SEMANA_CWL_ENVIADO
 
     guerra_normal = obtener_guerra_normal()
@@ -2045,6 +2151,7 @@ def verificar_cambios_guerra():
                     ATAQUES_REGISTRADOS[m.get("tag")] = len(m.get("attacks", []))
                 for r in rival.get("members", []):
                     ATAQUES_RIVALES_REGISTRADOS[r.get("tag")] = len(r.get("attacks", []))
+                _sincronizar_flags_tiempo_inicial(guerra_normal)
             elif estado_actual == "warEnded":
                 GUERRAS_FIN_ANUNCIADAS.add(war_key)
             BOT_INICIALIZADO = True
@@ -2057,6 +2164,8 @@ def verificar_cambios_guerra():
             ATAQUES_REGISTRADOS.clear()
             ATAQUES_RIVALES_REGISTRADOS.clear()
             RECORDATORIO_5H_ENVIADO = False
+            RECORDATORIO_3H_ENVIADO = False
+            RECORDATORIO_1H_ENVIADO = False
             PODIO_1H_ENVIADO = False
             PERFECTA_ANUNCIADA = False
 
@@ -2065,6 +2174,8 @@ def verificar_cambios_guerra():
             if GUERRA_ACTIVA_KEY != war_key or ESTADO_NORMAL_ANTERIOR != "inWar":
                 GUERRA_ACTIVA_KEY = war_key
                 RECORDATORIO_5H_ENVIADO = False
+                RECORDATORIO_3H_ENVIADO = False
+                RECORDATORIO_1H_ENVIADO = False
                 PODIO_1H_ENVIADO = False
                 PERFECTA_ANUNCIADA = False
                 ATAQUES_REGISTRADOS = {m.get("tag"): 0 for m in mi_clan.get("members", [])}
@@ -2131,6 +2242,7 @@ def verificar_cambios_guerra():
                     ATAQUES_REGISTRADOS[m.get("tag")] = len(m.get("attacks", []))
                 for r in g.get("opponent", {}).get("members", []):
                     ATAQUES_RIVALES_REGISTRADOS[r.get("tag")] = len(r.get("attacks", []))
+                _sincronizar_flags_tiempo_inicial(g)
             elif st == "preparation":
                 PREPARACIONES_ANUNCIADAS.add(wt)
 
@@ -2193,6 +2305,8 @@ def verificar_cambios_guerra():
         if GUERRA_ACTIVA_KEY != wt:
             GUERRA_ACTIVA_KEY = wt
             RECORDATORIO_5H_ENVIADO = False
+            RECORDATORIO_3H_ENVIADO = False
+            RECORDATORIO_1H_ENVIADO = False
             PODIO_1H_ENVIADO = False
             PERFECTA_ANUNCIADA = False
             ATAQUES_REGISTRADOS = {m.get("tag"): 0 for m in mc.get("members", [])}
@@ -2225,18 +2339,18 @@ def cmd_guerra():
     guerra = obtener_datos_guerra()
     estado = guerra.get("state")
     if estado == "notInWar": return "🌙 No hay guerra activa."
-    
+
     if guerra.get("isCWL", False):
         return "🏆 Luni se encuentra disputando la Liga de Guerras de Clanes (CWL). Usa el comando *!cwl* para ver el estado."
-    
+
     mi_clan, rival = guerra.get("clan", {}), guerra.get("opponent", {})
     analisis_th = generar_analisis_th(mi_clan, rival)
-    
+
     if estado == "preparation":
         return (f"⏳ *FASE DE PREPARACIÓN* ⏳\n\n⚔️ *{mi_clan.get('name', 'Luni')}* vs *{rival.get('name', 'Rival')}*\n\n"
                 f"⏳ La batalla *COMIENZA* en: *{calcular_tiempo(guerra.get('startTime'))}*\n────────────────\n"
                 f"✨ Balance de Ayuntamientos (TH)\n\n{analisis_th}\n\n¡Preparen sus aldeas!")
-    
+
     if estado == "warEnded":
         _, banner = evaluar_resultado_guerra(mi_clan, rival)
         return (f"🏁 *GUERRA TERMINADA* 🏁\n\n🏆 *{banner}*\n\n"
@@ -2304,7 +2418,7 @@ def cmd_ataques():
     if estado == "notInWar": return "🌙 No hay guerra activa."
     if estado == "preparation": return "🌙 La batalla está en fase de *Preparación*. Todos los ataques están pendientes."
     if estado == "warEnded": return "🌙 La batalla ya terminó. Usa *!resultados* para ver el marcador final."
-    return generar_mensaje_pendientes(guerra, es_automatico=False)
+    return generar_mensaje_pendientes(guerra, horas_restantes=None)
 
 def cmd_podio():
     guerra_normal = obtener_guerra_normal()
@@ -2333,18 +2447,86 @@ def cmd_rival():
 def cmd_historial():
     return generar_historial()
 
+def _es_admin(sender):
+    if not ADMIN_WHATSAPP:
+        return False
+    return sender == ADMIN_WHATSAPP
+
+def _ejecutar_comando_en_hilo(chat_id, sender, texto_limpio):
+    comando = texto_limpio.lower()
+    try:
+        if comando in ["!time", "!tiempo"]:
+            enviar_whatsapp(chat_id, cmd_time())
+        elif comando == "!guerra":
+            enviar_whatsapp(chat_id, cmd_guerra())
+        elif comando == "!cwl":
+            enviar_whatsapp(chat_id, cmd_cwl())
+        elif comando == "!resultados":
+            enviar_whatsapp(chat_id, cmd_resultados())
+        elif comando == "!ataques":
+            enviar_whatsapp(chat_id, cmd_ataques())
+        elif comando == "!podio":
+            enviar_whatsapp(chat_id, cmd_podio())
+        elif comando == "!limpieza":
+            enviar_whatsapp(chat_id, cmd_limpieza())
+        elif comando == "!rival":
+            enviar_whatsapp(chat_id, cmd_rival())
+        elif comando == "!historial":
+            enviar_whatsapp(chat_id, cmd_historial())
+        elif comando == "!tropas" or comando.startswith("!tropas "):
+            enviar_whatsapp(chat_id, cmd_tropas(comando))
+        elif comando == "!cosmo" or comando.startswith("!cosmo "):
+            enviar_whatsapp(chat_id, cmd_cosmo(texto_limpio, chat_id=chat_id))
+        elif comando == "!todos" or comando.startswith("!todos "):
+            aviso = texto_limpio[6:].strip()
+            cuerpo = f"📢 *@todos*\n{aviso}" if aviso else "📢 *@todos*"
+            enviar_whatsapp(chat_id, cuerpo, mencionar_todos=True)
+        elif comando == "!ip":
+            if not _es_admin(sender):
+                print(f"🚫 Intento no autorizado de !ip por: {sender}")
+                return
+            ip_actual = requests.get("https://api.ipify.org", timeout=10).text
+            enviar_whatsapp(chat_id, f"🌐 Mi IP local es: {ip_actual}")
+        elif comando.startswith("!token "):
+            if not _es_admin(sender):
+                print(f"🚫 Intento no autorizado de !token por: {sender}")
+                return
+            nuevo_token = texto_limpio[7:].strip()
+            HEADERS["Authorization"] = f"Bearer {nuevo_token}"
+            with COC_CACHE_LOCK:
+                COC_ENDPOINT_CACHE.clear()
+            enviar_whatsapp(chat_id, "✅ Token de Supercell actualizado en caliente y caché reiniciada.")
+        elif comando == "!debug":
+            if not _es_admin(sender):
+                print(f"🚫 Intento no autorizado de !debug por: {sender}")
+                return
+            res = consultar_api_coc(f"clans/%23{TAG_CLAN}/currentwar/leaguegroup", forzar=True)
+            if res:
+                enviar_whatsapp(chat_id, f"📡 Diagnóstico Supercell:\nCódigo: {res.status_code}\nDetalle: {res.text[:150]}")
+            else:
+                enviar_whatsapp(chat_id, "📡 Diagnóstico Supercell:\nSin respuesta de red.")
+    except Exception as e:
+        print(f"⚠️ Error ejecutando comando '{comando}': {e}")
+
 # ==========================================
 # 🚀 BUCLE PRINCIPAL
 # ==========================================
+
+def _vigilar_seguro():
+    with VIGILANTE_LOCK:
+        try:
+            verificar_cambios_guerra()
+        except Exception as e:
+            print(f"⚠️ Error en el vigilante: {e}")
 
 def procesar_mensajes():
     global ULTIMA_REVISION
     print("🔭 Cosmo (Bot de Luni) operando limpio en local/nube...")
     while True:
         ahora = time.time()
-        if ahora - ULTIMA_REVISION > INTERVALO_REVISION:
-            verificar_cambios_guerra()
+        if ahora - ULTIMA_REVISION >= INTERVALO_REVISION:
             ULTIMA_REVISION = ahora
+            threading.Thread(target=_vigilar_seguro, daemon=True).start()
 
         url = f"{GREEN_API_URL}{ID_INSTANCE}/receiveNotification/{API_TOKEN}"
         try:
@@ -2352,47 +2534,38 @@ def procesar_mensajes():
             if res.status_code == 200 and res.json():
                 datos = res.json()
                 receipt_id = datos.get("receiptId")
-                body = datos.get("body", {})
+                try:
+                    body = datos.get("body", {})
+                    if body.get("typeWebhook") in ["incomingMessageReceived", "outgoingMessageReceived"]:
+                        sender_data = body.get("senderData", {})
+                        chat_id = sender_data.get("chatId")
+                        sender = sender_data.get("sender", "")
+                        msg_data = body.get("messageData", {})
+                        tipo_msg = msg_data.get("typeMessage", "")
 
-                if body.get("typeWebhook") in ["incomingMessageReceived", "outgoingMessageReceived"]:
-                    chat_id = body.get("senderData", {}).get("chatId")
-                    msg_data = body.get("messageData", {})
-                    tipo_msg = msg_data.get("typeMessage", "")
-                    
-                    texto = ""
-                    if tipo_msg == "textMessage": texto = msg_data.get("textMessageData", {}).get("textMessage", "")
-                    elif tipo_msg == "extendedTextMessage": texto = msg_data.get("extendedTextMessageData", {}).get("text", "")
+                        texto = ""
+                        if tipo_msg == "textMessage":
+                            texto = msg_data.get("textMessageData", {}).get("textMessage", "")
+                        elif tipo_msg == "extendedTextMessage":
+                            texto = msg_data.get("extendedTextMessageData", {}).get("text", "")
 
-                    texto_limpio = texto.strip()
-                    comando = texto_limpio.lower()
-                    if comando:
-                        print(f"➤ Comando leído: {comando}")
-                        if comando in ["!time", "!tiempo"]: enviar_whatsapp(chat_id, cmd_time())
-                        elif comando == "!guerra": enviar_whatsapp(chat_id, cmd_guerra())
-                        elif comando == "!cwl": enviar_whatsapp(chat_id, cmd_cwl())
-                        elif comando == "!resultados": enviar_whatsapp(chat_id, cmd_resultados())
-                        elif comando == "!ataques": enviar_whatsapp(chat_id, cmd_ataques())
-                        elif comando == "!podio": enviar_whatsapp(chat_id, cmd_podio())
-                        elif comando == "!limpieza": enviar_whatsapp(chat_id, cmd_limpieza())
-                        elif comando == "!rival": enviar_whatsapp(chat_id, cmd_rival())
-                        elif comando == "!historial": enviar_whatsapp(chat_id, cmd_historial())
-                        elif comando == "!tropas" or comando.startswith("!tropas "): enviar_whatsapp(chat_id, cmd_tropas(comando))
-                        elif comando == "!cosmo" or comando.startswith("!cosmo "): enviar_whatsapp(chat_id, cmd_cosmo(texto_limpio, chat_id=chat_id))
-                        elif comando == "!ip": enviar_whatsapp(chat_id, f"🌐 Mi IP local es: {requests.get('https://api.ipify.org').text}")
-                        elif comando.startswith("!token "):
-                            nuevo_token = texto_limpio[7:].strip()
-                            HEADERS["Authorization"] = f"Bearer {nuevo_token}"
-                            enviar_whatsapp(chat_id, "✅ Token de Supercell actualizado en caliente. Cosmo está listo para la guerra.")
-                        elif comando == "!debug":
-                            res = requests.get(f"https://api.clashofclans.com/v1/clans/%23{TAG_CLAN}/currentwar/leaguegroup", headers=HEADERS)
-                            enviar_whatsapp(chat_id, f"📡 Diagnóstico Supercell:\nCódigo: {res.status_code}\nDetalle: {res.text[:150]}")
+                        texto_limpio = texto.strip()
+                        if texto_limpio.startswith("!"):
+                            print(f"➤ Comando leído ({sender}): {texto_limpio}")
+                            threading.Thread(
+                                target=_ejecutar_comando_en_hilo,
+                                args=(chat_id, sender, texto_limpio),
+                                daemon=True
+                            ).start()
+                finally:
+                    borrar_notificacion(receipt_id)
 
-                borrar_notificacion(receipt_id)
+        except requests.exceptions.RequestException:
+            pass
+        except Exception as e:
+            print(f"⚠️ Error general: {e}")
 
-        except requests.exceptions.RequestException: pass 
-        except Exception as e: print(f"⚠️ Error general: {e}")
-        
-        time.sleep(3) 
+        time.sleep(3)
 
 if __name__ == "__main__":
     threading.Thread(target=mantener_vivo, daemon=True).start()
