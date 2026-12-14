@@ -106,7 +106,7 @@ class ServidorFalso(BaseHTTPRequestHandler):
         self.wfile.write(b"Cosmo (Bot de Luni) esta vivo y operando!")
 
     def log_message(self, format, *args):
-        return  # Evita llenar los logs de Render con peticiones de ping
+        return
 
 def mantener_vivo():
     puerto = int(os.environ.get("PORT", 10000))
@@ -149,7 +149,7 @@ COC_CACHE_TTL = 5 * 60       # 5 minutos
 COC_CACHE_LOCK = threading.Lock()
 
 # Caché de participantes del grupo para menciones (@todos / @all)
-GRUPO_PARTICIPANTES_CACHE = {}  # chat_id -> (ts, [ids])
+GRUPO_PARTICIPANTES_CACHE = {}  # chat_id -> (ts, [numeros])
 GRUPO_CACHE_TTL = 15 * 60       # 15 minutos
 
 # ==========================================
@@ -230,7 +230,6 @@ HISTORIAL_COSMO = {}      # chat_id -> [{"role": ..., "content": ..., "ts": ...}
 HISTORIAL_COSMO_TTL = 20 * 60
 HISTORIAL_COSMO_MAX = 6   # Últimos 6 mensajes (3 turnos de ida y vuelta)
 
-# Mapa en lenguaje natural -> (Nombre ES, tipo API, [nombres API], [aliases])
 UNIDADES_NL = [
     # Tropas de Elixir
     ("Bárbaro", "troop", ["Barbarian"], ["barbaro", "barbaros", "super barbaro", "barbarian"]),
@@ -1012,14 +1011,12 @@ def cmd_cosmo(texto_original, chat_id="default"):
 
     bloques = []
 
-    # 1. Cargar datos base de Luni
     clan_luni, err_coc = _obtener_clan_cached()
     if clan_luni:
         bloques.append(_resumir_clan_para_ia(clan_luni, etiqueta="NUESTRO CLAN"))
     elif err_coc:
         bloques.append(f"AVISO API SUPERCELL: No se pudo leer Luni ({err_coc}). Si es 403, falta actualizar !token.")
 
-    # 2. Determinar clan objetivo
     clan_objetivo_data = clan_luni
     clan_objetivo_tag = TAG_CLAN
     clan_objetivo_nombre = clan_luni.get("name", "Luni") if clan_luni else "Luni"
@@ -1308,7 +1305,7 @@ def consultar_api_coc(endpoint, forzar=False):
     url = f"https://api.clashofclans.com/v1/{endpoint}"
     try:
         res = requests.get(url, headers=HEADERS, timeout=15)
-        _ = res.content  # Asegura lectura completa antes de guardar en caché
+        _ = res.content
         if res.status_code == 200:
             with COC_CACHE_LOCK:
                 if len(COC_ENDPOINT_CACHE) >= 200 and endpoint not in COC_ENDPOINT_CACHE:
@@ -1903,11 +1900,11 @@ def generar_mensaje_pendientes(guerra, horas_restantes=None):
     mi_clan, rival = guerra.get("clan", {}), guerra.get("opponent", {})
 
     if horas_restantes == 5:
-        titulo = "⏰ *¡ATENCIÓN! ÚLTIMAS 5 HORAS* ⏰"
+        titulo = "⏰ *RECORDATORIO — QUEDAN 5 HORAS* ⏰"
     elif horas_restantes == 3:
-        titulo = "⏰ *¡ATENCIÓN! ÚLTIMAS 3 HORAS* ⏰"
+        titulo = "⏰ *RECORDATORIO — QUEDAN 3 HORAS* ⏰"
     elif horas_restantes == 1:
-        titulo = "⏳ *¡ATENCIÓN! ÚLTIMA HORA* ⏳"
+        titulo = "🚨 *¡ÚLTIMA HORA DE BATALLA!* 🚨"
     else:
         titulo = "📋 *REPORTE DE ATAQUES PENDIENTES* 📋"
 
@@ -1915,9 +1912,11 @@ def generar_mensaje_pendientes(guerra, horas_restantes=None):
     ataques_permitidos = 1 if es_cwl else guerra.get("attacksPerMember", 2)
     tipo_guerra = f"Liga de Guerras — Día {guerra.get('diaCWL', '?')}" if es_cwl else "Guerra de Clanes"
 
-    msg = f"{titulo}\n\n🏆 Pendientes\n🏟️ {tipo_guerra}\n"
+    msg = f"{titulo}\n\n"
+    msg += f"🏟️ {tipo_guerra}\n"
     msg += f"⭐ Equipo: {mi_clan.get('stars', 0)} | Rival: {rival.get('stars', 0)}\n"
-    msg += f"⏰ Tiempo: {calcular_tiempo(guerra.get('endTime'))}\n\n⚔️ Faltan por atacar:\n\n"
+    msg += f"⏰ Tiempo restante: *{calcular_tiempo(guerra.get('endTime'))}*\n\n"
+    msg += "⚔️ *Jugadores con ataques pendientes:*\n\n"
 
     membros = sorted(mi_clan.get("members", []), key=lambda x: x.get("mapPosition", 999))
     todos_atacaron = True
@@ -1926,13 +1925,16 @@ def generar_mensaje_pendientes(guerra, horas_restantes=None):
         faltan = ataques_permitidos - len(m.get("attacks", []))
         if faltan > 0:
             todos_atacaron = False
-            emoji = "🌕" if faltan == 2 or ataques_permitidos == 1 else "🌗"
-            msg += f"#{m.get('mapPosition')} {m.get('name')} | {faltan}{emoji}\n"
+            if ataques_permitidos == 1:
+                detalle_atq = "1 ataque pendiente 🌕"
+            elif faltan == 2:
+                detalle_atq = "2 ataques pendientes 🌕🌕"
+            else:
+                detalle_atq = "1 ataque pendiente 🌗"
+            msg += f"• #{m.get('mapPosition')} *{m.get('name')}* — {detalle_atq}\n"
 
     if todos_atacaron:
-        msg += "¡Todo el clan ha hecho sus ataques! 🎉\n"
-    elif horas_restantes is not None:
-        msg += "\n📢 @todos"
+        msg += "✅ ¡Todo el clan ya realizó sus ataques! 🎉"
 
     return msg.strip()
 
@@ -1953,13 +1955,16 @@ def obtener_participantes_grupo(chat_id):
         res = requests.post(url, json={"groupId": chat_id}, timeout=15)
         if res.status_code == 200:
             data = res.json()
-            participantes = [
-                p.get("id") for p in data.get("participants", [])
-                if p.get("id") and str(p.get("id")).endswith("@c.us")
-            ]
-            if participantes:
-                GRUPO_PARTICIPANTES_CACHE[chat_id] = (ahora, participantes)
-                return participantes
+            numeros = []
+            for p in data.get("participants", []):
+                pid = str(p.get("id", ""))
+                if pid.endswith("@c.us"):
+                    num = pid.split("@")[0].strip()
+                    if num and num not in numeros:
+                        numeros.append(num)
+            if numeros:
+                GRUPO_PARTICIPANTES_CACHE[chat_id] = (ahora, numeros)
+                return numeros
     except Exception as e:
         print(f"⚠️ Error obteniendo participantes del grupo: {e}")
 
@@ -1969,13 +1974,21 @@ def enviar_whatsapp(chat_id, mensaje, mencionar_todos=False):
     if not chat_id or not mensaje:
         return
     url = f"{GREEN_API_URL}{ID_INSTANCE}/sendMessage/{API_TOKEN}"
-    payload = {"chatId": chat_id, "message": mensaje}
+
+    texto_a_enviar = mensaje
     if mencionar_todos and str(chat_id).endswith("@g.us"):
-        menciones = obtener_participantes_grupo(chat_id)
-        if menciones:
-            payload["mentions"] = menciones
+        numeros = obtener_participantes_grupo(chat_id)
+        if numeros:
+            menciones_txt = " ".join(f"@{num}" for num in numeros)
+            texto_a_enviar = f"{mensaje}\n\n📢 {menciones_txt}"
+
     try:
-        requests.post(url, json=payload, timeout=15)
+        res = requests.post(url, json={"chatId": chat_id, "message": texto_a_enviar}, timeout=15)
+        if res.status_code != 200:
+            print(f"⚠️ Green-API respondió HTTP {res.status_code}: {res.text[:150]}")
+            if texto_a_enviar != mensaje:
+                # Reintento inmediato sin menciones para garantizar que el mensaje siempre llegue
+                requests.post(url, json={"chatId": chat_id, "message": mensaje}, timeout=15)
     except requests.RequestException as e:
         print(f"⚠️ Error enviando mensaje a WhatsApp: {e}")
 
@@ -2076,24 +2089,24 @@ def _procesar_eventos_en_guerra(guerra, guerras_cwl=None):
     if restante is None or restante <= 0:
         return
 
-    # 3a. Recordatorio 1/3: 5 horas antes (18000s) con mención @todos
+    # 3a. Recordatorio 1/3: cuando quedan 5 horas (18000s) — Lista de pendientes + Limpieza
     if restante <= 18000 and not RECORDATORIO_5H_ENVIADO:
+        enviar_autonomo(generar_mensaje_pendientes(guerra, horas_restantes=5), mencionar_todos=False)
         if mi_clan.get('stars', 0) < max_estrellas:
-            enviar_autonomo(generar_mensaje_pendientes(guerra, horas_restantes=5), mencionar_todos=True)
             enviar_autonomo(generar_limpieza(guerra))
         RECORDATORIO_5H_ENVIADO = True
 
-    # 3b. Recordatorio 2/3: 3 horas antes (10800s) con mención @todos
+    # 3b. Recordatorio 2/3: cuando quedan 3 horas (10800s) — Lista de pendientes + Limpieza
     if restante <= 10800 and not RECORDATORIO_3H_ENVIADO:
+        enviar_autonomo(generar_mensaje_pendientes(guerra, horas_restantes=3), mencionar_todos=False)
         if mi_clan.get('stars', 0) < max_estrellas:
-            enviar_autonomo(generar_mensaje_pendientes(guerra, horas_restantes=3), mencionar_todos=True)
             enviar_autonomo(generar_limpieza(guerra))
         RECORDATORIO_3H_ENVIADO = True
 
-    # 3c. Recordatorio 3/3: 1 hora antes (3600s) con mención @todos
+    # 3c. Recordatorio 3/3: cuando queda 1 hora (3600s) — Lista de pendientes CON MENCIÓN A TODOS + Limpieza
     if restante <= 3600 and not RECORDATORIO_1H_ENVIADO:
+        enviar_autonomo(generar_mensaje_pendientes(guerra, horas_restantes=1), mencionar_todos=True)
         if mi_clan.get('stars', 0) < max_estrellas:
-            enviar_autonomo(generar_mensaje_pendientes(guerra, horas_restantes=1), mencionar_todos=True)
             enviar_autonomo(generar_limpieza(guerra))
         RECORDATORIO_1H_ENVIADO = True
 
@@ -2479,7 +2492,7 @@ def _ejecutar_comando_en_hilo(chat_id, sender, texto_limpio):
             enviar_whatsapp(chat_id, cmd_cosmo(texto_limpio, chat_id=chat_id))
         elif comando == "!todos" or comando.startswith("!todos "):
             aviso = texto_limpio[6:].strip()
-            cuerpo = f"📢 *@todos*\n{aviso}" if aviso else "📢 *@todos*"
+            cuerpo = f"📢 *AVISO PARA EL CLAN*\n{aviso}" if aviso else "📢 *AVISO PARA EL CLAN*"
             enviar_whatsapp(chat_id, cuerpo, mencionar_todos=True)
         elif comando == "!ip":
             if not _es_admin(sender):
