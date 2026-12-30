@@ -17,7 +17,8 @@ TAG_CLAN = os.getenv("TAG_CLAN", "2R2PJUJ9C").replace("#", "")
 ID_INSTANCE = os.getenv("ID_INSTANCE")
 API_TOKEN = os.getenv("API_TOKEN")
 GREEN_API_URL = os.getenv("GREEN_API_URL", "https://7107.api.greenapi.com/waInstance")
-CHAT_ID_GRUPO = os.getenv("CHAT_ID_GRUPO", "")  # Se usa para los mensajes autónomos
+CHAT_ID_GRUPO = os.getenv("CHAT_ID_GRUPO", "").strip()    # Grupo habitual (todo el detalle)
+CHAT_ID_AVISOS = os.getenv("CHAT_ID_AVISOS", "").strip()  # Avisos de comunidad (pendientes importantes + resultados CWL)
 ADMIN_WHATSAPP = os.getenv("ADMIN_WHATSAPP", "").strip()  # Ej: 56912345678@c.us
 
 # IA Groq (solo para !cosmo)
@@ -147,10 +148,6 @@ VIGILANTE_LOCK = threading.Lock()
 COC_ENDPOINT_CACHE = {}      # endpoint -> (ts, response)
 COC_CACHE_TTL = 5 * 60       # 5 minutos
 COC_CACHE_LOCK = threading.Lock()
-
-# Caché de participantes del grupo para menciones (@todos / @all)
-GRUPO_PARTICIPANTES_CACHE = {}  # chat_id -> (ts, [numeros])
-GRUPO_CACHE_TTL = 15 * 60       # 15 minutos
 
 # ==========================================
 # 🤖 CONEXIÓN DIRECTA A GROQ (!cosmo)
@@ -806,6 +803,149 @@ def _perfil_vivo(tag_sin_hash, incluir_battlelog=False):
         f"- Hechizos: {', '.join(hechizos)}"
     )
 
+# ==========================================
+# 🧠 EVALUACIÓN MATEMÁTICA Y TÁCTICA DE BATALLA
+# ==========================================
+
+def evaluar_situacion_batalla(guerra):
+    """
+    Calcula exactamente si Luni tiene pleno, cuántas estrellas reales se pueden ganar
+    con los ataques pendientes (acotado por los huecos en cada aldea enemiga),
+    cuántas estrellas puede alcanzar el rival, y si conviene enviar recordatorios.
+    """
+    mi_clan, rival = guerra.get("clan", {}), guerra.get("opponent", {})
+    es_cwl = guerra.get("isCWL", False)
+    ataques_permitidos = 1 if es_cwl else guerra.get("attacksPerMember", 2)
+
+    miembros_luni = mi_clan.get("members", []) or []
+    miembros_rival = rival.get("members", []) or []
+    team_size = guerra.get("teamSize") or len(miembros_luni) or len(miembros_rival)
+    max_estrellas = team_size * 3
+
+    e_luni = mi_clan.get("stars", 0) or 0
+    e_rival = rival.get("stars", 0) or 0
+    d_luni = float(mi_clan.get("destructionPercentage", 0) or 0)
+    d_rival = float(rival.get("destructionPercentage", 0) or 0)
+
+    pendientes = []
+    ataques_restantes_luni = 0
+    for m in sorted(miembros_luni, key=lambda x: x.get("mapPosition", 999)):
+        faltan = max(0, ataques_permitidos - len(m.get("attacks") or []))
+        if faltan > 0:
+            pendientes.append((m, faltan))
+            ataques_restantes_luni += faltan
+
+    ataques_restantes_rival = sum(
+        max(0, ataques_permitidos - len(r.get("attacks") or []))
+        for r in miembros_rival
+    )
+
+    # Huecos reales en aldeas enemigas (ordenados de mayor a menor ganancia posible por ataque)
+    huecos_rival = sorted(
+        [max(0, 3 - (r.get("bestOpponentAttack") or {}).get("stars", 0)) for r in miembros_rival],
+        reverse=True
+    )
+    ganables_luni = sum(huecos_rival[:ataques_restantes_luni]) if ataques_restantes_luni > 0 else 0
+    if max_estrellas > 0:
+        ganables_luni = min(ganables_luni, max(0, max_estrellas - e_luni))
+    max_posible_luni = e_luni + ganables_luni
+
+    # Huecos reales en aldeas de Luni (cuántas estrellas puede aún sacar el rival)
+    huecos_luni = sorted(
+        [max(0, 3 - (m.get("bestOpponentAttack") or {}).get("stars", 0)) for m in miembros_luni],
+        reverse=True
+    )
+    ganables_rival = sum(huecos_luni[:ataques_restantes_rival]) if ataques_restantes_rival > 0 else 0
+    if max_estrellas > 0:
+        ganables_rival = min(ganables_rival, max(0, max_estrellas - e_rival))
+    max_posible_rival = e_rival + ganables_rival
+
+    es_pleno = (max_estrellas > 0 and e_luni >= max_estrellas)
+    rival_puede_igualar_o_superar = max_posible_rival >= e_luni
+    puede_ganar_estrellas = max_posible_luni > e_rival
+    puede_empatar_estrellas = max_posible_luni == e_rival
+
+    if es_pleno:
+        estado = "pleno"
+        debe_avisar = False
+        resumen = f"🌟 ¡Guerra plena! ({e_luni}/{max_estrellas}⭐). Los ataques restantes ya no cambian las estrellas."
+    elif ataques_restantes_luni == 0:
+        estado = "sin_pendientes"
+        debe_avisar = False
+        resumen = "✅ Todo el clan ya completó sus ataques."
+    elif ganables_luni == 0:
+        estado = "sin_ganancia"
+        debe_avisar = False
+        resumen = "ℹ️ No quedan estrellas por sumar en el mapa enemigo."
+    elif e_luni < e_rival:
+        if puede_ganar_estrellas:
+            estado = "remontable"
+            debe_avisar = True
+            resumen = f"🔥 ¡Se puede remontar! Hasta +{ganables_luni}⭐ disponibles (máx {max_posible_luni}⭐ vs {e_rival}⭐ actuales del rival)."
+        elif puede_empatar_estrellas:
+            estado = "empatable"
+            debe_avisar = True
+            resumen = f"⚖️ ¡Se puede empatar por estrellas! Máx {max_posible_luni}⭐ (se definiría por % de destrucción)."
+        else:
+            estado = "perdida_matematica"
+            if es_cwl:
+                debe_avisar = True
+                resumen = (
+                    f"📊 Ya no alcanza para ganar el día (máx {max_posible_luni}⭐ vs {e_rival}⭐), "
+                    f"pero aún hay +{ganables_luni}⭐ en juego que suman para la tabla de la Liga."
+                )
+            else:
+                debe_avisar = False
+                resumen = (
+                    f"📉 Matemáticamente ya no alcanza para empatar ni dar vuelta "
+                    f"(máx {max_posible_luni}⭐ vs {e_rival}⭐ del rival)."
+                )
+    elif e_luni == e_rival:
+        estado = "empate_en_juego"
+        debe_avisar = True
+        resumen = f"⚖️ ¡Empate en vivo ({e_luni}⭐)! Cada estrella decide (hasta +{ganables_luni}⭐ disponibles)."
+    else:  # e_luni > e_rival
+        if rival_puede_igualar_o_superar:
+            estado = "ventaja_en_riesgo"
+            debe_avisar = True
+            resumen = (
+                f"🛡️ Vamos arriba ({e_luni}⭐ vs {e_rival}⭐), pero el rival aún puede llegar a {max_posible_rival}⭐ "
+                f"({ataques_restantes_rival} atq rival). Podemos asegurar hasta +{ganables_luni}⭐."
+            )
+        elif es_cwl:
+            estado = "ventaja_asegurada_cwl"
+            debe_avisar = True
+            resumen = (
+                f"🏆 Día asegurado por estrellas ({e_luni}⭐ vs máx {max_posible_rival}⭐ rival), "
+                f"pero aún hay +{ganables_luni}⭐ disponibles para la tabla de la Liga."
+            )
+        else:
+            estado = "victoria_asegurada"
+            debe_avisar = False
+            resumen = f"✅ Victoria matemática asegurada por estrellas ({e_luni}⭐ vs máx {max_posible_rival}⭐ rival)."
+
+    return {
+        "es_cwl": es_cwl,
+        "ataques_permitidos": ataques_permitidos,
+        "team_size": team_size,
+        "max_estrellas": max_estrellas,
+        "e_luni": e_luni,
+        "e_rival": e_rival,
+        "d_luni": d_luni,
+        "d_rival": d_rival,
+        "pendientes": pendientes,
+        "ataques_restantes_luni": ataques_restantes_luni,
+        "ataques_restantes_rival": ataques_restantes_rival,
+        "ganables_luni": ganables_luni,
+        "ganables_rival": ganables_rival,
+        "max_posible_luni": max_posible_luni,
+        "max_posible_rival": max_posible_rival,
+        "es_pleno": es_pleno,
+        "debe_avisar": debe_avisar,
+        "estado": estado,
+        "resumen": resumen,
+    }
+
 def _construir_contexto_batalla_y_cwl(incluir_clanes_cwl=False):
     bloques = []
     guerra_normal = obtener_guerra_normal()
@@ -829,6 +969,13 @@ def _construir_contexto_batalla_y_cwl(incluir_clanes_cwl=False):
         ]
 
         if estado in ("inWar", "warEnded"):
+            ev = evaluar_situacion_batalla(guerra_normal)
+            lineas.append(
+                f"- SITUACIÓN TÁCTICA Y MATEMÁTICA: {ev['resumen']}\n"
+                f"  • Pleno Luni: {'SÍ' if ev['es_pleno'] else 'NO'} ({ev['e_luni']}/{ev['max_estrellas']}⭐)\n"
+                f"  • Luni: {ev['ataques_restantes_luni']} atq pendientes, puede sumar hasta +{ev['ganables_luni']}⭐ (máx {ev['max_posible_luni']}⭐)\n"
+                f"  • Rival: {ev['ataques_restantes_rival']} atq pendientes, puede sumar hasta +{ev['ganables_rival']}⭐ (máx {ev['max_posible_rival']}⭐)"
+            )
             pendientes = []
             detalle_jug = []
             for m in sorted(mc.get("members", []), key=lambda x: x.get("mapPosition", 999)):
@@ -867,9 +1014,17 @@ def _construir_contexto_batalla_y_cwl(incluir_clanes_cwl=False):
     dias_restantes_despues = max(0, total_rondas - (dia_actual if isinstance(dia_actual, int) else 0))
     record = generar_record_cwl_linea(guerras_cwl)
 
+    estrellas_ataque_cwl = sum(g.get("clan", {}).get("stars", 0) for g in guerras_cwl if g.get("state") in ("inWar", "warEnded"))
+    victorias_cwl = sum(
+        1 for g in guerras_cwl
+        if g.get("state") == "warEnded" and evaluar_resultado_guerra(g.get("clan", {}), g.get("opponent", {}))[0] == "win"
+    )
+    bonus_victorias_cwl = victorias_cwl * 10
+
     lineas_cwl = [
-        f"LIGA CWL (Temporada {season} — Día actual: {dia_actual} de {total_rondas} — Estado del día: {estado_act}):",
+        f"LIGA CWL (Temporada {season} — Estado liga: {estado_liga} — Día actual: {dia_actual} de {total_rondas} — Estado del día: {estado_act}):",
         f"- Tiempo del Día {dia_actual}: {tiempo_dia} (quedan {dias_restantes_despues} días completos adicionales después de esta ronda para cerrar toda la CWL)",
+        f"- Puntos CWL de Luni (estrellas ataque + bonus victorias cerradas): {estrellas_ataque_cwl}⭐ + {bonus_victorias_cwl}⭐ bonus = {estrellas_ataque_cwl + bonus_victorias_cwl}⭐",
         f"- Marcador Día {dia_actual}: {mc.get('name', 'Luni')} {mc.get('stars', 0)}⭐ ({mc.get('destructionPercentage', 0):.2f}%) vs {rv.get('name', 'Rival')} ({rv.get('tag', '')}) {rv.get('stars', 0)}⭐ ({rv.get('destructionPercentage', 0):.2f}%)"
     ]
     if record:
@@ -894,6 +1049,13 @@ def _construir_contexto_batalla_y_cwl(incluir_clanes_cwl=False):
         )
 
     if estado_act == "inWar":
+        ev = evaluar_situacion_batalla(activa)
+        lineas_cwl.append(
+            f"- SITUACIÓN TÁCTICA Y MATEMÁTICA HOY (Día {dia_actual}): {ev['resumen']}\n"
+            f"  • Pleno Luni hoy: {'SÍ' if ev['es_pleno'] else 'NO'} ({ev['e_luni']}/{ev['max_estrellas']}⭐)\n"
+            f"  • Luni hoy: {ev['ataques_restantes_luni']} atq pendientes, puede sumar hasta +{ev['ganables_luni']}⭐ (máx {ev['max_posible_luni']}⭐)\n"
+            f"  • Rival hoy: {ev['ataques_restantes_rival']} atq pendientes, puede sumar hasta +{ev['ganables_rival']}⭐ (máx {ev['max_posible_rival']}⭐)"
+        )
         pendientes = [
             f"#{m.get('mapPosition')} {m.get('name')}"
             for m in sorted(mc.get("members", []), key=lambda x: x.get("mapPosition", 999))
@@ -927,6 +1089,8 @@ def _construir_contexto_batalla_y_cwl(incluir_clanes_cwl=False):
                     "dest": 0.0,
                     "atqs": 0,
                     "alineado": 0,
+                    "plenos": 0,
+                    "no_atacados": 0,
                     "dias": []
                 }
             j = jugadores_cwl[tag]
@@ -940,17 +1104,23 @@ def _construir_contexto_batalla_y_cwl(incluir_clanes_cwl=False):
                 j["estrellas"] += est
                 j["dest"] += dst
                 j["atqs"] += 1
+                if est == 3:
+                    j["plenos"] += 1
                 j["dias"].append(f"D{dia}:{est}⭐({formatear_porcentaje(dst)})")
             else:
+                j["no_atacados"] += 1
                 j["dias"].append(f"D{dia}:sin atacar")
 
     if jugadores_cwl:
         ordenados = sorted(jugadores_cwl.values(), key=lambda x: (x["estrellas"], x["dest"]), reverse=True)
-        det_jug = [
-            f"  • {j['nombre']} (TH{j['th']}): {j['estrellas']}⭐ total, {formatear_porcentaje(j['dest'])} dest [{j['atqs']}/{j['alineado']} atq] -> {', '.join(j['dias'])}"
-            for j in ordenados
-        ]
-        lineas_cwl.append("- ESTRELLAS POR JUGADOR EN ESTA CWL:\n" + "\n".join(det_jug))
+        det_jug = []
+        for j in ordenados:
+            prom = (j["estrellas"] / j["atqs"]) if j["atqs"] > 0 else 0.0
+            det_jug.append(
+                f"  • {j['nombre']} (TH{j['th']}): {j['estrellas']}⭐ total (prom {prom:.2f}⭐/atq, {j['plenos']} plenos), "
+                f"{formatear_porcentaje(j['dest'])} dest [{j['atqs']}/{j['alineado']} atq, {j['no_atacados']} sin atacar] -> {', '.join(j['dias'])}"
+            )
+        lineas_cwl.append("- RENDIMIENTO Y EFICIENCIA POR JUGADOR EN ESTA CWL (para evaluar bonos):\n" + "\n".join(det_jug))
 
     bloques.append("\n".join(lineas_cwl))
 
@@ -1237,17 +1407,21 @@ def cmd_cosmo(texto_original, chat_id="default"):
                 bloques.append(analisis_tac)
 
     palabras_batalla = (
-        "guerra", "cwl", "liga", "rival", "rivales", "enemigo", "enemigos", "ataque", "ataques", "atacar", "atacado",
+        "guerra", "cwl", "liga", "ligas", "rival", "rivales", "enemigo", "enemigos", "ataque", "ataques", "atacar", "atacado",
         "falta", "faltan", "pendiente", "marcador", "estrella", "estrellas", "tiempo", "time",
         "hora", "horas", "termina", "queda", "quedan", "dia", "dias", "podio", "mvp", "limpieza",
         "resultado", "resultados", "manco", "mejor", "peor", "ganando", "perdiendo", "vamos",
         "clanes", "enfrent", "grupo", "oponente", "th", "ths", "ayuntamiento", "tabla", "ronda",
-        "manana", "siguiente", "preparacion", "castillo", "castillos", "hoy", "actual"
+        "manana", "siguiente", "preparacion", "castillo", "castillos", "hoy", "actual",
+        "pleno", "remontar", "remonta", "empate", "empatar", "desempate", "alcanza", "bono", "bonos",
+        "medalla", "medallas", "ascenso", "descenso", "subir", "bajar", "posicion", "posiciones",
+        "promedio", "eficiencia", "competitivo", "esports", "espejo", "espejos", "dip"
     )
     palabras_grupo_cwl = (
         "clanes", "grupo", "enfrent", "rivales", "oponente", "oponentes", "th", "ths",
         "ayuntamiento", "ayuntamientos", "toca", "tocan", "proximo", "siguiente", "siguientes",
-        "tabla", "cwl", "liga", "manana"
+        "tabla", "cwl", "liga", "ligas", "manana", "ascenso", "descenso", "subir", "bajar",
+        "bono", "bonos", "medalla", "medallas", "posicion", "posiciones"
     )
 
     if any(p in q_det_norm for p in palabras_batalla):
@@ -1265,10 +1439,16 @@ def cmd_cosmo(texto_original, chat_id="default"):
         "Usa esta información con naturalidad SOLO si preguntan por roles o liderazgo; nunca repitas títulos de forma forzada ni hagas halagos vacíos.\n"
         "- Formato WhatsApp: usa *negritas* con un solo asterisco (nunca **doble** ni ##) y usa '• ' para listas (nunca '* ').\n"
         "TUS CAPACIDADES REALES (reconócelas siempre como tuyas):\n"
-        "- Comandos: !time / !tiempo, !guerra, !cwl, !resultados, !ataques, !podio, !limpieza, !rival, !historial, !tropas, !todos y !cosmo (y '!cosmo olvidar' para reiniciar memoria).\n"
+        "- Comandos: !time / !tiempo, !guerra, !cwl, !resultados, !ataques, !podio, !limpieza, !rival, !historial, !tropas y !cosmo (y '!cosmo olvidar' para reiniciar memoria).\n"
         "- SÍ puedes consultar en vivo a Luni, al clan enemigo actual, al rival de cualquier día sorteado de la CWL (incluido el día siguiente en preparación), a los 8 clanes de la CWL y a CUALQUIER clan o jugador externo si te dan su #TAG.\n"
         "- SÍ tienes acceso al bloque ANÁLISIS TÁCTICO REAL DE TROPAS cuando aparece abajo: úsalo para responder qué tropas tienen más subidas (con sus niveles exactos Nv.X/Y), estimar si atacan más por aire o tierra y recomendar rellenos de castillo defensivo. Nunca digas que no tienes acceso a esos niveles si el bloque está presente.\n"
+        "- SÍ tienes acceso al bloque SITUACIÓN TÁCTICA Y MATEMÁTICA cuando aparece: úsalo con exactitud para indicar si hay pleno, si los ataques pendientes pueden dar vuelta o empatar la batalla, o cuántas estrellas reales quedan disponibles en el mapa (nunca digas que hay que atacar para remontar si el cálculo demuestra que es imposible o que ya hay pleno).\n"
         "- Cuando aparezca 'ClashKing battlelog' en un perfil, resume esos registros directamente en texto en tu respuesta.\n"
+        "CONOCIMIENTO COMPETITIVO Y LIGAS (CWL):\n"
+        "- Dominas las reglas generales de CWL: formato de 7 jornadas con 8 clanes, 1 ataque por jugador por ronda, +10⭐ de bonus por cada guerra ganada, desempate de la tabla por porcentaje total de destrucción, ascensos/descensos según liga y que incluso en días perdidos cada estrella sigue sumando para la clasificación final.\n"
+        "- Sabes evaluar bonos de CWL con criterio justo usando los datos de RENDIMIENTO Y EFICIENCIA (estrellas totales, promedio ⭐/ataque, plenos, destrucción y sobre todo no haber dejado ataques sin hacer).\n"
+        "- Dominas estrategia competitiva de guerras y ligas: cuándo hacer *dip* (bajar a asegurar 3⭐ en TH inferior) vs atacar espejo vs asegurar 2⭐ ante *mismatch* fuerte de TH en CWL, importancia del porcentaje de destrucción para desempates, elección de bases anti-2 vs anti-3 y gestión de ataques en cierre de ronda.\n"
+        "- Si preguntan por ganadores/fechas exactas de torneos mundiales recientes que no estén en el bloque de datos, indica con honestidad que no tienes resultados en vivo de torneos externos.\n"
         "DATOS DE SUPERCELL: Todo lo del bloque DATOS EN VIVO DE SUPERCELL son datos reales y públicos del juego. "
         "Úsalos exactamente como vienen (sin inventar números ni jugadores) y usa nombres oficiales en español "
         "(Rey Bárbaro, Reina Arquera, Gran Centinela, Campeona Real, Príncipe Esbirro, Duque Dragón)."
@@ -1896,8 +2076,10 @@ def generar_podio_cwl_acumulado(guerras_cwl, titulo=None):
 
     return msg.strip()
 
-def generar_mensaje_pendientes(guerra, horas_restantes=None):
+def generar_mensaje_pendientes(guerra, horas_restantes=None, evaluacion=None):
     mi_clan, rival = guerra.get("clan", {}), guerra.get("opponent", {})
+    if evaluacion is None:
+        evaluacion = evaluar_situacion_batalla(guerra)
 
     if horas_restantes == 5:
         titulo = "⏰ *RECORDATORIO — QUEDAN 5 HORAS* ⏰"
@@ -1908,89 +2090,42 @@ def generar_mensaje_pendientes(guerra, horas_restantes=None):
     else:
         titulo = "📋 *REPORTE DE ATAQUES PENDIENTES* 📋"
 
-    es_cwl = guerra.get("isCWL", False)
-    ataques_permitidos = 1 if es_cwl else guerra.get("attacksPerMember", 2)
+    es_cwl = evaluacion["es_cwl"]
     tipo_guerra = f"Liga de Guerras — Día {guerra.get('diaCWL', '?')}" if es_cwl else "Guerra de Clanes"
 
     msg = f"{titulo}\n\n"
     msg += f"🏟️ {tipo_guerra}\n"
     msg += f"⭐ Equipo: {mi_clan.get('stars', 0)} | Rival: {rival.get('stars', 0)}\n"
-    msg += f"⏰ Tiempo restante: *{calcular_tiempo(guerra.get('endTime'))}*\n\n"
+    msg += f"⏰ Tiempo restante: *{calcular_tiempo(guerra.get('endTime'))}*\n"
+    msg += f"{evaluacion['resumen']}\n\n"
     msg += "⚔️ *Jugadores con ataques pendientes:*\n\n"
 
-    membros = sorted(mi_clan.get("members", []), key=lambda x: x.get("mapPosition", 999))
-    todos_atacaron = True
-
-    for m in membros:
-        faltan = ataques_permitidos - len(m.get("attacks", []))
-        if faltan > 0:
-            todos_atacaron = False
-            if ataques_permitidos == 1:
-                detalle_atq = "1 ataque pendiente 🌕"
-            elif faltan == 2:
-                detalle_atq = "2 ataques pendientes 🌕🌕"
+    if not evaluacion["pendientes"]:
+        msg += "✅ ¡Todo el clan ya realizó sus ataques! 🎉"
+    else:
+        for m, faltan in evaluacion["pendientes"]:
+            if faltan >= 2:
+                detalle_atq = "2 ataques pendientes 🌕"
             else:
                 detalle_atq = "1 ataque pendiente 🌗"
             msg += f"• #{m.get('mapPosition')} *{m.get('name')}* — {detalle_atq}\n"
 
-    if todos_atacaron:
-        msg += "✅ ¡Todo el clan ya realizó sus ataques! 🎉"
-
     return msg.strip()
 
 # ==========================================
-# 📱 FUNCIONES DE WHATSAPP Y MENCIONES (@todos)
+# 📱 FUNCIONES DE WHATSAPP (SIN MENCIONES @)
 # ==========================================
 
-def obtener_participantes_grupo(chat_id):
-    if not chat_id or not str(chat_id).endswith("@g.us"):
-        return []
-    ahora = time.time()
-    cached = GRUPO_PARTICIPANTES_CACHE.get(chat_id)
-    if cached and (ahora - cached[0]) < GRUPO_CACHE_TTL:
-        return cached[1]
-
-    url = f"{GREEN_API_URL}{ID_INSTANCE}/getGroupData/{API_TOKEN}"
-    try:
-        res = requests.post(url, json={"groupId": chat_id}, timeout=15)
-        if res.status_code == 200:
-            data = res.json()
-            numeros = []
-            for p in data.get("participants", []):
-                pid = str(p.get("id", ""))
-                if pid.endswith("@c.us"):
-                    num = pid.split("@")[0].strip()
-                    if num and num not in numeros:
-                        numeros.append(num)
-            if numeros:
-                GRUPO_PARTICIPANTES_CACHE[chat_id] = (ahora, numeros)
-                return numeros
-    except Exception as e:
-        print(f"⚠️ Error obteniendo participantes del grupo: {e}")
-
-    return cached[1] if cached else []
-
-def enviar_whatsapp(chat_id, mensaje, mencionar_todos=False):
+def enviar_whatsapp(chat_id, mensaje):
     if not chat_id or not mensaje:
         return
     url = f"{GREEN_API_URL}{ID_INSTANCE}/sendMessage/{API_TOKEN}"
-
-    texto_a_enviar = mensaje
-    if mencionar_todos and str(chat_id).endswith("@g.us"):
-        numeros = obtener_participantes_grupo(chat_id)
-        if numeros:
-            menciones_txt = " ".join(f"@{num}" for num in numeros)
-            texto_a_enviar = f"{mensaje}\n\n📢 {menciones_txt}"
-
     try:
-        res = requests.post(url, json={"chatId": chat_id, "message": texto_a_enviar}, timeout=15)
+        res = requests.post(url, json={"chatId": chat_id, "message": mensaje}, timeout=15)
         if res.status_code != 200:
-            print(f"⚠️ Green-API respondió HTTP {res.status_code}: {res.text[:150]}")
-            if texto_a_enviar != mensaje:
-                # Reintento inmediato sin menciones para garantizar que el mensaje siempre llegue
-                requests.post(url, json={"chatId": chat_id, "message": mensaje}, timeout=15)
+            print(f"⚠️ Green-API respondió HTTP {res.status_code} ({chat_id}): {res.text[:150]}")
     except requests.RequestException as e:
-        print(f"⚠️ Error enviando mensaje a WhatsApp: {e}")
+        print(f"⚠️ Error enviando mensaje a WhatsApp ({chat_id}): {e}")
 
 def borrar_notificacion(receipt_id):
     if not receipt_id:
@@ -2003,9 +2138,13 @@ def borrar_notificacion(receipt_id):
     except requests.RequestException as e:
         print(f"⚠️ Error borrando notificación {receipt_id}: {e}")
 
-def enviar_autonomo(mensaje, mencionar_todos=False):
+def enviar_autonomo(mensaje):
     if CHAT_ID_GRUPO:
-        enviar_whatsapp(CHAT_ID_GRUPO, mensaje, mencionar_todos=mencionar_todos)
+        enviar_whatsapp(CHAT_ID_GRUPO, mensaje)
+
+def enviar_avisos(mensaje):
+    if CHAT_ID_AVISOS and CHAT_ID_AVISOS != CHAT_ID_GRUPO:
+        enviar_whatsapp(CHAT_ID_AVISOS, mensaje)
 
 # ==========================================
 # 🤖 EL VIGILANTE (EVENTOS AUTÓNOMOS)
@@ -2021,7 +2160,7 @@ def _procesar_eventos_en_guerra(guerra, guerras_cwl=None):
     es_cwl = guerra.get("isCWL", False)
     marcador_str = formatear_marcador_estrellas(mi_clan, rival)
 
-    # 1a. Detectar nuevos ataques de nuestro clan
+    # 1a. Detectar nuevos ataques de nuestro clan (solo grupo habitual)
     for m in mi_clan.get("members", []):
         tag = m.get("tag")
         ataques = m.get("attacks", [])
@@ -2050,7 +2189,7 @@ def _procesar_eventos_en_guerra(guerra, guerras_cwl=None):
 
         ATAQUES_REGISTRADOS[tag] = act_len
 
-    # 1b. Detectar nuevos ataques del clan enemigo contra nosotros
+    # 1b. Detectar nuevos ataques del clan enemigo contra nosotros (solo grupo habitual)
     for r in rival.get("members", []):
         tag = r.get("tag")
         ataques = r.get("attacks", [])
@@ -2079,9 +2218,10 @@ def _procesar_eventos_en_guerra(guerra, guerras_cwl=None):
 
         ATAQUES_RIVALES_REGISTRADOS[tag] = act_len
 
+    ev = evaluar_situacion_batalla(guerra)
+
     # 2. Guerra perfecta
-    max_estrellas = guerra.get("teamSize", 0) * 3
-    if mi_clan.get('stars', 0) == max_estrellas and max_estrellas > 0 and not PERFECTA_ANUNCIADA:
+    if ev["es_pleno"] and not PERFECTA_ANUNCIADA:
         enviar_autonomo("🌟 *¡GUERRA PERFECTA ALCANZADA!* 🌟\nEl clan logró todas las estrellas posibles.")
         PERFECTA_ANUNCIADA = True
 
@@ -2089,35 +2229,51 @@ def _procesar_eventos_en_guerra(guerra, guerras_cwl=None):
     if restante is None or restante <= 0:
         return
 
-    # 3a. Recordatorio 1/3: cuando quedan 5 horas (18000s) — Lista de pendientes + Limpieza
+    # 3a. Recordatorio inteligente 1/3: cuando quedan 5 horas (18000s)
     if restante <= 18000 and not RECORDATORIO_5H_ENVIADO:
-        enviar_autonomo(generar_mensaje_pendientes(guerra, horas_restantes=5), mencionar_todos=False)
-        if mi_clan.get('stars', 0) < max_estrellas:
-            enviar_autonomo(generar_limpieza(guerra))
+        if ev["debe_avisar"]:
+            msg_pend = generar_mensaje_pendientes(guerra, horas_restantes=5, evaluacion=ev)
+            enviar_autonomo(msg_pend)
+            enviar_avisos(msg_pend)
+            if not ev["es_pleno"] and ev["ganables_luni"] > 0:
+                enviar_autonomo(generar_limpieza(guerra))
+        else:
+            print(f"ℹ️ Recordatorio 5h omitido ({ev['estado']}): {ev['e_luni']}⭐ vs {ev['e_rival']}⭐")
         RECORDATORIO_5H_ENVIADO = True
 
-    # 3b. Recordatorio 2/3: cuando quedan 3 horas (10800s) — Lista de pendientes + Limpieza
+    # 3b. Recordatorio inteligente 2/3: cuando quedan 3 horas (10800s)
     if restante <= 10800 and not RECORDATORIO_3H_ENVIADO:
-        enviar_autonomo(generar_mensaje_pendientes(guerra, horas_restantes=3), mencionar_todos=False)
-        if mi_clan.get('stars', 0) < max_estrellas:
-            enviar_autonomo(generar_limpieza(guerra))
+        if ev["debe_avisar"]:
+            msg_pend = generar_mensaje_pendientes(guerra, horas_restantes=3, evaluacion=ev)
+            enviar_autonomo(msg_pend)
+            enviar_avisos(msg_pend)
+            if not ev["es_pleno"] and ev["ganables_luni"] > 0:
+                enviar_autonomo(generar_limpieza(guerra))
+        else:
+            print(f"ℹ️ Recordatorio 3h omitido ({ev['estado']}): {ev['e_luni']}⭐ vs {ev['e_rival']}⭐")
         RECORDATORIO_3H_ENVIADO = True
 
-    # 3c. Recordatorio 3/3: cuando queda 1 hora (3600s) — Lista de pendientes CON MENCIÓN A TODOS + Limpieza
+    # 3c. Recordatorio inteligente 3/3: cuando queda 1 hora (3600s)
     if restante <= 3600 and not RECORDATORIO_1H_ENVIADO:
-        enviar_autonomo(generar_mensaje_pendientes(guerra, horas_restantes=1), mencionar_todos=True)
-        if mi_clan.get('stars', 0) < max_estrellas:
-            enviar_autonomo(generar_limpieza(guerra))
+        if ev["debe_avisar"]:
+            msg_pend = generar_mensaje_pendientes(guerra, horas_restantes=1, evaluacion=ev)
+            enviar_autonomo(msg_pend)
+            enviar_avisos(msg_pend)
+            if not ev["es_pleno"] and ev["ganables_luni"] > 0:
+                enviar_autonomo(generar_limpieza(guerra))
+        else:
+            print(f"ℹ️ Recordatorio 1h omitido ({ev['estado']}): {ev['e_luni']}⭐ vs {ev['e_rival']}⭐")
         RECORDATORIO_1H_ENVIADO = True
 
-    # 4. Alerta de cierre + Podio en vivo 1 hora antes de terminar
+    # 4. Alerta de cierre + Podio en vivo 1 hora antes (solo grupo habitual)
     if restante <= 3600 and not PODIO_1H_ENVIADO:
         e_luni, e_rival = mi_clan.get("stars", 0), rival.get("stars", 0)
         etiqueta = f"DÍA {guerra.get('diaCWL', '?')} DE LIGA" if es_cwl else "GUERRA"
+        nota_extra = "\n🌟 ¡Pleno asegurado!" if ev["es_pleno"] else ""
         enviar_autonomo(
             f"⏳ *¡ÚLTIMA HORA — {etiqueta}!* ⏳\n"
             f"🏰 {nombre_clan}: {e_luni} ⭐ vs {rival.get('name', 'Rival')}: {e_rival} ⭐\n"
-            f"⏰ Queda menos de 1 hora para cerrar el día."
+            f"⏰ Queda menos de 1 hora para cerrar el día.{nota_extra}"
         )
         if es_cwl and guerras_cwl:
             enviar_autonomo(generar_podio_cwl_acumulado(guerras_cwl, titulo="🏆 *PODIO ACUMULADO PREVIO AL CIERRE ({rango}) — {clan}* 🏆"))
@@ -2126,7 +2282,13 @@ def _procesar_eventos_en_guerra(guerra, guerras_cwl=None):
         PODIO_1H_ENVIADO = True
 
 def _sincronizar_flags_tiempo_inicial(guerra):
-    global RECORDATORIO_5H_ENVIADO, RECORDATORIO_3H_ENVIADO, RECORDATORIO_1H_ENVIADO, PODIO_1H_ENVIADO
+    global RECORDATORIO_5H_ENVIADO, RECORDATORIO_3H_ENVIADO, RECORDATORIO_1H_ENVIADO
+    global PODIO_1H_ENVIADO, PERFECTA_ANUNCIADA
+
+    ev = evaluar_situacion_batalla(guerra)
+    if ev["es_pleno"]:
+        PERFECTA_ANUNCIADA = True
+
     restante = obtener_segundos_restantes(guerra.get("endTime"))
     if restante is None:
         return
@@ -2265,7 +2427,7 @@ def verificar_cambios_guerra():
         BOT_INICIALIZADO = True
         return
 
-    # 1. Detectar días de CWL recién terminados
+    # 1. Detectar días de CWL recién terminados (resultados van también a Avisos)
     for g in guerras_cwl:
         wt = g.get("warTag")
         if g.get("state") == "warEnded" and wt not in GUERRAS_FIN_ANUNCIADAS:
@@ -2273,7 +2435,9 @@ def verificar_cambios_guerra():
             mc, rv = g.get("clan", {}), g.get("opponent", {})
             dia = g.get("diaCWL", "?")
 
-            enviar_autonomo(generar_resultados_finales(mc, rv, g, terminada=True))
+            msg_res_cwl = generar_resultados_finales(mc, rv, g, terminada=True)
+            enviar_autonomo(msg_res_cwl)
+            enviar_avisos(msg_res_cwl)
             enviar_autonomo(
                 generar_podio_cwl_acumulado(
                     guerras_cwl,
@@ -2281,14 +2445,16 @@ def verificar_cambios_guerra():
                 )
             )
 
-    # 2. Detectar si terminó la semana completa de la Liga
+    # 2. Detectar si terminó la semana completa de la Liga (resumen final va también a Avisos)
     liga_terminada = (
         estado_liga == "ended"
         or (total_rondas > 0 and len(guerras_cwl) == total_rondas and all(g.get("state") == "warEnded" for g in guerras_cwl))
     )
     if liga_terminada and RESUMEN_SEMANA_CWL_ENVIADO != season:
         RESUMEN_SEMANA_CWL_ENVIADO = season
-        enviar_autonomo(generar_resumen_semana_cwl(guerras_cwl))
+        msg_resumen_liga = generar_resumen_semana_cwl(guerras_cwl)
+        enviar_autonomo(msg_resumen_liga)
+        enviar_avisos(msg_resumen_liga)
         enviar_autonomo(
             generar_podio_cwl_acumulado(
                 guerras_cwl,
@@ -2296,7 +2462,7 @@ def verificar_cambios_guerra():
             )
         )
 
-    # 3. Detectar nuevos días en preparación
+    # 3. Detectar nuevos días en preparación (solo grupo habitual)
     for g in guerras_cwl:
         wt = g.get("warTag")
         if g.get("state") == "preparation" and wt not in PREPARACIONES_ANUNCIADAS:
@@ -2490,10 +2656,12 @@ def _ejecutar_comando_en_hilo(chat_id, sender, texto_limpio):
             enviar_whatsapp(chat_id, cmd_tropas(comando))
         elif comando == "!cosmo" or comando.startswith("!cosmo "):
             enviar_whatsapp(chat_id, cmd_cosmo(texto_limpio, chat_id=chat_id))
-        elif comando == "!todos" or comando.startswith("!todos "):
-            aviso = texto_limpio[6:].strip()
-            cuerpo = f"📢 *AVISO PARA EL CLAN*\n{aviso}" if aviso else "📢 *AVISO PARA EL CLAN*"
-            enviar_whatsapp(chat_id, cuerpo, mencionar_todos=True)
+        elif comando == "!chatid":
+            if not _es_admin(sender):
+                print(f"🚫 Intento no autorizado de !chatid por: {sender}")
+                return
+            print(f"🆔 CHAT_ID detectado ({sender}): {chat_id}")
+            enviar_whatsapp(chat_id, f"🆔 El ID de este chat es:\n`{chat_id}`")
         elif comando == "!ip":
             if not _es_admin(sender):
                 print(f"🚫 Intento no autorizado de !ip por: {sender}")
