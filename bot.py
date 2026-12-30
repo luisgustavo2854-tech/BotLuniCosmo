@@ -18,7 +18,7 @@ ID_INSTANCE = os.getenv("ID_INSTANCE")
 API_TOKEN = os.getenv("API_TOKEN")
 GREEN_API_URL = os.getenv("GREEN_API_URL", "https://7107.api.greenapi.com/waInstance")
 CHAT_ID_GRUPO = os.getenv("CHAT_ID_GRUPO", "").strip()    # Grupo habitual (todo el detalle)
-CHAT_ID_AVISOS = os.getenv("CHAT_ID_AVISOS", "").strip()  # Avisos de comunidad (pendientes importantes + resultados CWL)
+CHAT_ID_AVISOS = os.getenv("CHAT_ID_AVISOS", "").strip()  # Avisos de comunidad (solo CWL: pendientes importantes + resultados)
 ADMIN_WHATSAPP = os.getenv("ADMIN_WHATSAPP", "").strip()  # Ej: 56912345678@c.us
 
 # IA Groq (solo para !cosmo)
@@ -2234,7 +2234,8 @@ def _procesar_eventos_en_guerra(guerra, guerras_cwl=None):
         if ev["debe_avisar"]:
             msg_pend = generar_mensaje_pendientes(guerra, horas_restantes=5, evaluacion=ev)
             enviar_autonomo(msg_pend)
-            enviar_avisos(msg_pend)
+            if es_cwl:
+                enviar_avisos(msg_pend)
             if not ev["es_pleno"] and ev["ganables_luni"] > 0:
                 enviar_autonomo(generar_limpieza(guerra))
         else:
@@ -2246,7 +2247,8 @@ def _procesar_eventos_en_guerra(guerra, guerras_cwl=None):
         if ev["debe_avisar"]:
             msg_pend = generar_mensaje_pendientes(guerra, horas_restantes=3, evaluacion=ev)
             enviar_autonomo(msg_pend)
-            enviar_avisos(msg_pend)
+            if es_cwl:
+                enviar_avisos(msg_pend)
             if not ev["es_pleno"] and ev["ganables_luni"] > 0:
                 enviar_autonomo(generar_limpieza(guerra))
         else:
@@ -2258,7 +2260,8 @@ def _procesar_eventos_en_guerra(guerra, guerras_cwl=None):
         if ev["debe_avisar"]:
             msg_pend = generar_mensaje_pendientes(guerra, horas_restantes=1, evaluacion=ev)
             enviar_autonomo(msg_pend)
-            enviar_avisos(msg_pend)
+            if es_cwl:
+                enviar_avisos(msg_pend)
             if not ev["es_pleno"] and ev["ganables_luni"] > 0:
                 enviar_autonomo(generar_limpieza(guerra))
         else:
@@ -2741,8 +2744,8 @@ def procesar_mensajes():
                 finally:
                     borrar_notificacion(receipt_id)
 
-        except requests.exceptions.RequestException:
-            pass
+        except requests.exceptions.RequestException as e:
+            print(f"⚠️ Error de red con Green API: {e}")
         except Exception as e:
             print(f"⚠️ Error general: {e}")
 
